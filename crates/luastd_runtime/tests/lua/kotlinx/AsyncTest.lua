@@ -210,7 +210,7 @@ describe("AsyncTest", function ()
     -- defer: no standalone `Job()` parent or `CoroutineStart.ATOMIC`.
     pending("testOverriddenParent")
 
-    -- defer: no `invokeOnCompletion`/`DisposableHandle` or `getCompleted`.
+    -- not-applicable: exercises Kotlin's internal incomplete-state handling by using a DisposableHandle as the Deferred result, then calls experimental getCompleted accessors; luastd has no equivalent result-state API.
     pending("testIncompleteAsyncState")
 
     -- not-applicable: no dispatchers (`Dispatchers.Unconfined`); one LocalSet runs everything.
