@@ -38,7 +38,8 @@ describe("AsyncTest", function ()
         end)
     )
 
-    -- defer: no `CoroutineStart.UNDISPATCHED`; `async` always dispatches.
+    -- not-applicable: Kotlin's CoroutineStart.UNDISPATCHED runs the body
+    -- immediately until first suspension; luastd exposes no async start modes.
     pending("testUndispatched")
 
     it(
