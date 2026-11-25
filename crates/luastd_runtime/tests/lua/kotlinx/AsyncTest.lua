@@ -55,7 +55,8 @@ describe("AsyncTest", function ()
         end)
     )
 
-    -- defer: no `NonCancellable`, `CoroutineStart.ATOMIC` or cancellation causes.
+    -- not-applicable: requires NonCancellable, ATOMIC start, and a catchable
+    -- cancellation cause; luastd exposes none of these (ADR 0005).
     pending("testCancellationWithCause")
 
     -- adapted: no standalone `Job()` parent; the deferred lives in a
@@ -133,7 +134,8 @@ describe("AsyncTest", function ()
         end)
     )
 
-    -- defer: no `NonCancellable` or `CoroutineStart.ATOMIC`.
+    -- not-applicable: requires NonCancellable and ATOMIC start so the body
+    -- runs after parent cancellation; luastd exposes neither (ADR 0005).
     pending("testCancellationTransparency")
 
     it(
