@@ -151,7 +151,9 @@ describe("BasicOperationsTest", function ()
         end)
     )
 
-    -- defer: `iter` is a plain closure, with no `has_next`/`next` protocol.
+    -- not-applicable: Kotlin's iterator separates suspending hasNext from
+    -- synchronous next; Lua's iterator is one closure call per received value.
+    -- Its protocol has no separate next call whose ordering can be invalid.
     pending("testIteratorHasNextMustPrecedeNext")
 
     -- adapted: the callback receives luastd's Cancelled error table in place
