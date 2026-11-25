@@ -1,7 +1,5 @@
 -- Port of kotlinx.coroutines' RendezvousChannelTest.
--- Cases that rely on ChannelResult, UNDISTPATCHED, or Kotlin's close behavior
--- remain deferred where luastd has no equivalent.
----@diagnostic disable: await-in-sync
+-- ChannelResult behavior is adapted to structured luastd errors and booleans.
 
 local async = require("luastd.async")
 local luastd_test = require("luastd_test")
@@ -270,12 +268,51 @@ describe("RendezvousChannelTest", function ()
         end)
     )
 
-    -- defer: the source requires CoroutineStart.UNDISPATCHED and catches
-    -- channel cancellation as CancellationException (ADR 0005).
-    pending("testConsumeAll")
+    -- adapted: scheduler-visible async senders are each yielded to until their
+    -- rendezvous send suspends; ADR 0005 exposes cancellation via try_await.
+    it(
+        "testConsumeAll",
+        runtest(function ()
+            local q = async.channel(async.RENDEZVOUS)
+            ---@type luastd.async.Deferred<any>[]
+            local senders = {}
+            for i = 1, 10 do
+                senders[i] = async.async(function ()
+                    q:send(i)
+                    error("send should remain suspended until a receiver arrives")
+                end)
+                async.yield()
+            end
+            q:cancel()
+            assert.is_true(q:is_closed())
+            assert.is_true(q:is_closed_for_receive())
+            for i = 1, #senders do
+                local ok, err = async.try_await(senders[i])
+                assert.is_false(ok)
+                assert.is_equal("JobCancelled", err.kind)
+            end
+        end)
+    )
 
-    -- defer: Channel.cancel(cause) is not supported.
-    pending("testCancelWithCause")
+    -- adapted: use luastd's shared cancellation error as the supplied cause;
+    -- ADR 0005 reports the receive cancellation as false, JobCancelled.
+    it(
+        "testCancelWithCause",
+        runtest(function ()
+            local channel = async.channel(async.RENDEZVOUS)
+            local cause = luastd_test.TestCancellationException()
+            channel:on_close(function (received)
+                assert.is_equal(cause, received)
+            end)
+            channel:cancel(cause)
+            local receiving = async.async(function ()
+                return channel:receive()
+            end)
+            local ok, err = async.try_await(receiving)
+            assert.is_false(ok)
+            assert.is_equal("JobCancelled", err.kind)
+        end)
+    )
 
     it(
         "testDropOldest",
