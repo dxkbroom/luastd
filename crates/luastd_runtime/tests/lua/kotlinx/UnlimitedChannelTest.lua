@@ -54,7 +54,7 @@ describe("UnlimitedChannelTest", function ()
         "testCancelWithCause",
         runtest(function ()
             local channel = async.channel(async.UNLIMITED)
-            local cause = async._new_error("Cancelled", "test cancellation")
+            local cause = luastd_test.TestCancellationException("test cancellation")
             channel:on_close(function (received)
                 assert.is_equal(cause, received)
             end)

@@ -278,6 +278,13 @@ function M.TestException(message)
     return native.error("TestException", message)
 end
 
+--- kotlinx's `TestCancellationException`: the shared luastd cancellation error.
+---@param message? string
+---@return luastd.Error
+function M.TestCancellationException(message)
+    return native.error("Cancelled", message)
+end
+
 --- kotlinx's `TestException1`.
 ---@param message? string
 ---@return luastd.Error
