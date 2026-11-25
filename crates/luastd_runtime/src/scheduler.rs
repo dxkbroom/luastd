@@ -585,6 +585,8 @@ struct ChannelState {
     closed: Cell<bool>,
     /// The error `close` was called with, if any.
     closed_reason: RefCell<Option<Value>>,
+    close_handler_registered: Cell<bool>,
+    close_handler: RefCell<Option<Function>>,
     /// `cancel()`d: closed, buffer dropped, senders are cancelled.
     cancelled: Cell<bool>,
     changed: Notify,
@@ -660,6 +662,8 @@ impl Channel {
             waiting_receivers: Cell::new(0),
             closed: Cell::new(false),
             closed_reason: RefCell::default(),
+            close_handler_registered: Cell::new(false),
+            close_handler: RefCell::default(),
             cancelled: Cell::new(false),
             changed: Notify::new(),
         }))
@@ -830,22 +834,54 @@ impl Channel {
         }
     }
 
-    fn close(&self, reason: Option<Value>) {
+    fn on_close(&self, handler: Function) -> Result<()> {
+        if self.0.close_handler_registered.replace(true) {
+            return Err(crate::errors::LuaError::new(
+                "ChannelCloseHandlerAlreadyRegistered",
+                "a channel close handler can only be registered once",
+            )
+            .into());
+        }
         if self.0.closed.get() {
-            return;
+            let reason = self.0.closed_reason.borrow().clone().unwrap_or(Value::Nil);
+            handler.call::<()>(reason)?;
+        } else {
+            *self.0.close_handler.borrow_mut() = Some(handler);
+        }
+        Ok(())
+    }
+
+    fn notify_close(&self) -> Result<()> {
+        if let Some(handler) = self.0.close_handler.borrow_mut().take() {
+            let reason = self.0.closed_reason.borrow().clone().unwrap_or(Value::Nil);
+            handler.call::<()>(reason)?;
+        }
+        Ok(())
+    }
+
+    fn close(&self, reason: Option<Value>) -> Result<bool> {
+        if self.0.closed.get() {
+            return Ok(false);
         }
         if let Some(reason) = reason {
             *self.0.closed_reason.borrow_mut() = Some(reason);
         }
         self.0.closed.set(true);
         self.0.changed.notify_waiters();
+        self.notify_close()?;
+        Ok(true)
     }
 
-    fn cancel(&self) {
+    fn cancel(&self, reason: Value) -> Result<()> {
+        if self.0.closed.get() {
+            return Ok(());
+        }
+        *self.0.closed_reason.borrow_mut() = Some(reason);
         self.0.cancelled.set(true);
         self.0.closed.set(true);
         self.0.queue.borrow_mut().clear();
         self.0.changed.notify_waiters();
+        self.notify_close()
     }
 }
 
@@ -1199,15 +1235,17 @@ fn core(lua: &Lua) -> Result<Table> {
     core.set(
         "close",
         lua.create_function(|_, (ch, reason): (UserDataRef<Channel>, Option<Value>)| {
-            ch.close(reason);
-            Ok(())
+            ch.close(reason)
         })?,
     )?;
     core.set(
         "cancel_channel",
-        lua.create_function(|_, ch: UserDataRef<Channel>| {
-            ch.cancel();
-            Ok(())
+        lua.create_function(|_, (ch, reason): (UserDataRef<Channel>, Value)| ch.cancel(reason))?,
+    )?;
+    core.set(
+        "on_close",
+        lua.create_function(|_, (ch, handler): (UserDataRef<Channel>, Function)| {
+            ch.on_close(handler)
         })?,
     )?;
     core.set(

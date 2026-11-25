@@ -420,12 +420,21 @@ function Channel:receive() end
 --- becomes the error that receivers and senders raise instead of
 --- `ChannelClosed`.
 ---@param cause? luastd.Error
+---@return boolean whether this call closed the channel
 function Channel:close(cause) end
+
+--- Register the channel's one close handler. It runs once when the channel
+--- closes, receives the close cause (or nil), and runs immediately if already
+--- closed. Registering a second handler raises `ChannelCloseHandlerAlreadyRegistered`.
+---@param handler fun(cause: luastd.Error?)
+function Channel:on_close(handler) end
 
 --- Close the channel, drop buffered values, and cancel pending and future
 --- senders, including the producer job of a `produce` channel. Call it when a
---- consumer stops early.
-function Channel:cancel() end
+--- consumer stops early. `cause` is passed to the close handler when present;
+--- otherwise it receives a `Cancelled` error. `close()` without a cause passes nil.
+---@param cause? luastd.Error
+function Channel:cancel(cause) end
 
 --- Whether `close` or `cancel` has been called.
 ---@return boolean

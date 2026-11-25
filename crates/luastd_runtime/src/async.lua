@@ -616,11 +616,17 @@ function Channel:receive()
 end
 
 function Channel:close(cause)
-    core.close(self._channel, cause)
+    return core.close(self._channel, cause)
 end
 
-function Channel:cancel()
-    core.cancel_channel(self._channel)
+function Channel:on_close(handler)
+    check_fn(handler, 1, "on_close")
+    core.on_close(self._channel, handler)
+end
+
+function Channel:cancel(cause)
+    if cause == nil then cause = CANCELLED end
+    core.cancel_channel(self._channel, cause)
     if self._producer then core.cancel(self._producer) end
 end
 
