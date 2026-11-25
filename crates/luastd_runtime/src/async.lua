@@ -615,6 +615,14 @@ function Channel:receive()
     error(new_error("ChannelClosed", "receive on a closed, empty channel"), 2)
 end
 
+function Channel:receive_catching()
+    local status, value, reason = core.receive(self._channel)
+    if status == "value" then return true, value end
+    if status == "cancelled" then raise_cancelled() end
+    if reason ~= nil then return false, nil, reason end
+    return false, nil, new_error("ChannelClosed", "receive on a closed, empty channel")
+end
+
 function Channel:close(cause)
     return core.close(self._channel, cause)
 end

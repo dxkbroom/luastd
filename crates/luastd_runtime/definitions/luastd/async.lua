@@ -416,6 +416,14 @@ function Channel:try_receive() end
 ---@return T
 function Channel:receive() end
 
+--- Receive the next value without raising for channel closure. Returns
+--- `true, value`, or `false, nil, error` when the channel is closed or
+--- cancelled. Cancellation of the receiving coroutine still raises.
+---@async
+---@return_overload true, T
+---@return_overload false, nil, luastd.Error
+function Channel:receive_catching() end
+
 --- Close the channel; waiting receivers see the end of the stream. `cause`
 --- becomes the error that receivers and senders raise instead of
 --- `ChannelClosed`.
