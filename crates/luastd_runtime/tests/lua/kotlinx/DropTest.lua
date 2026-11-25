@@ -7,13 +7,13 @@ local runtest = luastd_test.runtest
 
 -- kotlin: kotlinx-coroutines-core/common/test/flow/operators/DropTest.kt@1.11.0
 describe("DropTest", function ()
-    -- adapted: there is no single_or_null terminal; assert the large drop through an empty list.
+    -- adapted: Flow has no sum terminal, so the remaining values are summed explicitly.
     it("testDrop", runtest(function ()
         local source = flow.from({ 1, 2, 3 })
         local dropped = source:drop(1):to_list()
         assert.same({ 2, 3 }, dropped)
         assert.is_equal(5, dropped[1] + dropped[2])
-        assert.same({}, source:drop(2147483647):to_list())
+        assert.is_nil(source:drop(2147483647):single_or_null())
         assert.is_equal(3, source:drop(1):take(2):drop(1):single())
     end))
 

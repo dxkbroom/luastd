@@ -78,12 +78,11 @@ describe("FlatMapLatestTest", function ()
         end)
     )
 
-    -- adapted: an empty result table represents Kotlin's null from singleOrNull.
     it(
         "testEmptyFlow",
         runtest(function ()
-            local result = flow.empty():flat_map_latest(function () return flow.of_one(1) end):to_list()
-            assert.same({}, result)
+            local result = flow.empty():flat_map_latest(function () return flow.of_one(1) end):single_or_null()
+            assert.is_nil(result)
         end)
     )
 

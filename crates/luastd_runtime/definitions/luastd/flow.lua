@@ -106,6 +106,13 @@ function Flow:first(predicate) end
 ---@return T?
 function Flow:first_or_null(predicate) end
 
+--- Return the only emitted value, or nil when the flow is empty or emits more
+--- than one value.
+--- Stops collecting as soon as a second value is emitted.
+---@async
+---@return T?
+function Flow:single_or_null() end
+
 --- The single value (or single matching `predicate`).
 ---@async
 ---@param predicate? fun(value: T): boolean
@@ -338,7 +345,7 @@ function Flow:cancellable() end
 
 --- Buffer upstream with a channel of capacity `cap` (default 64).
 --- `async.CONFLATED` selects capacity one with `DROP_OLDEST`.
----@param cap? integer
+---@param cap?      integer
 ---@param overflow? "SUSPEND" | "DROP_OLDEST" | "DROP_LATEST"
 ---@return luastd.flow.Flow<T>
 function Flow:buffer(cap, overflow) end

@@ -181,6 +181,27 @@ function Flow:first_or_null(pred)
     return result
 end
 
+function Flow:single_or_null()
+    local result = nil
+    local found = false
+    local ok, err = pcall(function ()
+        self._run(function (v)
+            if not found then
+                result = v
+                found = true
+            else
+                result = nil
+                error(BREAK)
+            end
+        end)
+    end)
+    if not ok and not rawequal(err, BREAK) then
+        error(err, 0)
+    end
+    if found then return result end
+    return nil
+end
+
 function Flow:single(pred)
     local count = 0
     local result

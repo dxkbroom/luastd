@@ -64,7 +64,7 @@ describe("DebounceTest", function ()
     it(
         "testEmpty",
         runtest(function ()
-            assert.same({}, flow.empty():debounce(10000):to_list())
+            assert.is_nil(flow.empty():debounce(10000):single_or_null())
         end)
     )
 

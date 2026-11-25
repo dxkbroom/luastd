@@ -86,13 +86,12 @@ describe("TimeoutTest", function ()
         end)
     )
 
-    -- adapted: Flow has no single_or_null terminal; an empty list asserts that
-    -- an empty upstream completes before its inactivity timeout.
+    -- adapted: luastd uses real delays instead of Kotlin's virtual test time.
     it(
         "testEmpty",
         runtest(function ()
-            local values = flow.empty():timeout(40):to_list()
-            assert.same({}, values)
+            local value = flow.empty():timeout(40):single_or_null()
+            assert.is_nil(value)
         end)
     )
 

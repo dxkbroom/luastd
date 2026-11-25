@@ -92,13 +92,11 @@ describe("TransformLatestTest", function ()
         end)
     )
 
-    -- adapted: no single_or_null terminal exists; an empty result list verifies
-    -- that the transform emits nothing for an empty source.
     it(
         "testEmptyFlow",
         runtest(function ()
-            local result = flow.empty():transform_latest(function (emit) emit(1) end):to_list()
-            assert.same({}, result)
+            local result = flow.empty():transform_latest(function (emit) emit(1) end):single_or_null()
+            assert.is_nil(result)
         end)
     )
 

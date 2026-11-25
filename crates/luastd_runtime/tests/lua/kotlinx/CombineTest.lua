@@ -56,7 +56,7 @@ describe("CombineTest", function ()
     it(
         "testEmptyFlow",
         runtest(function ()
-            assert.same({}, flow.empty():combine(flow.empty(), function () return "x" end):to_list())
+            assert.is_nil(flow.empty():combine(flow.empty(), function () return "x" end):single_or_null())
         end)
     )
 
