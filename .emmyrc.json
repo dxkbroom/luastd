@@ -17,6 +17,9 @@
     "paramHint": true,
     "localHint": true
   },
+  "diagnostics": {
+    "globals": ["unpack"]
+  },
   "test": {
     "framework": "busted"
   }

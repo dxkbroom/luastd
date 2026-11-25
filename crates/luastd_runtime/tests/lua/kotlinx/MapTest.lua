@@ -20,7 +20,7 @@ describe("MapTest", function ()
 
     -- adapted: use async.scope and a child cancellation hook to observe the
     -- upstream child cleanup while catch emits the replacement value.
-    it("testErrorCancelsUpstream", runtest(function ()
+    it("testErrorCancelsUpstream", runtest(function (t)
         local cancelled = false
         local latch = async.channel(0)
         local failure = luastd_test.TestException()

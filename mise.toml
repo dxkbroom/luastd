@@ -4,15 +4,18 @@ rumdl = "0.2.79"
 tombi = "1.9.8"
 rust = "1.99.0"
 uv = "0.13.9"
+# These versions are linked to the sibling fork's release build; `fork:build`
+# rebuilds that directory and refreshes the mise links. Initialize each with
+# `mise link <tool>@main-kbroom ../emmylua-analyzer-rust/target/release`.
+emmylua_check = "main-kbroom"
+emmylua_ls = "main-kbroom"
+luafmt = "main-kbroom"
+
+[settings]
+minimum_release_age = "0s"
 
 [env]
-# TODO: temporary local build of fork branch main-kbroom while we keep
-# modifying it. Move to a remote source later, e.g. the mise `cargo:` backend
-# from https://github.com/dxkbroom/emmylua-analyzer-rust (branch or tag), or
-# fork releases via `github:dxkbroom/emmylua-analyzer-rust`.
-# Refresh the binaries with `mise run fork:build`.
 _.path = [
-  "{{config_root}}/../emmylua-analyzer-rust/target/release",
   "./target/debug",
 ]
 FPATH = "./completions:{{env.FPATH | default(value='')}}"
