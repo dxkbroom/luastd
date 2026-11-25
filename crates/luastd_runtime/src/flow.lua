@@ -698,6 +698,42 @@ function Flow:catch(handler)
     end)
 end
 
+-- Run the latest action for each upstream value. Upstream uses a rendezvous
+-- channel so the coordinator can switch actions before accepting the next
+-- value; action emissions go directly downstream so buffer operators retain
+-- control of backpressure.
+local function run_latest(up, action, emit)
+    async.scope(function (scope)
+        local values = async.channel(async.RENDEZVOUS)
+        local current
+
+        scope:launch(function ()
+            up._run(function (value)
+                values:send(encode_shared(value))
+            end)
+            values:close()
+        end)
+
+        for value in values:iter() do
+            if current then
+                current:cancel()
+                async.join(current)
+            end
+            current = scope:launch(function ()
+                action(emit, decode_shared(value))
+            end)
+            -- Give the new action a turn before receiving another upstream
+            -- value. It can finish synchronously, or suspend and be cancelled
+            -- when the next value arrives.
+            async.yield()
+        end
+
+        if current then
+            async.join(current)
+        end
+    end)
+end
+
 -- deferred operators
 function Flow:flat_map_concat(fn)
     local up = self
@@ -712,17 +748,19 @@ end
 function Flow:flat_map_latest(fn)
     local up = self
     return new_flow(function (emit)
-        up._run(function (v)
-            local inner = fn(v)
-            inner._run(emit)
-        end)
+        run_latest(up, function (out, value)
+            local inner = fn(value)
+            inner._run(out)
+        end, emit)
     end)
 end
 
 function Flow:transform_latest(fn)
     local up = self
     return new_flow(function (emit)
-        up._run(function (v) fn(emit, v) end)
+        run_latest(up, function (out, value)
+            fn(out, value)
+        end, emit)
     end)
 end
 
@@ -836,8 +874,9 @@ function Flow:conflate()
 end
 
 function Flow:collect_latest(fn)
-    -- synchronous collection: behaves like collect
-    self._run(fn)
+    run_latest(self, function (_, value)
+        fn(value)
+    end)
 end
 
 function Flow:zip(other, transform)

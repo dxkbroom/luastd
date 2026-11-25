@@ -1,6 +1,7 @@
 -- Port of kotlinx.coroutines' CollectLatestTest.
 
 local flow = require("luastd.flow")
+local async = require("luastd.async")
 local luastd_test = require("luastd_test")
 local runtest = luastd_test.runtest
 
@@ -14,18 +15,34 @@ describe("CollectLatestTest", function ()
         end)
     )
 
-    -- defer: yielding collector actions are not cancelled when later values
-    -- arrive because the current implementation collects synchronously.
-    pending("testSuspension")
+    -- adapted: suspend the earlier actions explicitly because Lua's yield
+    -- scheduler can resume them before the next source value is coordinated.
+    it(
+        "testSuspension",
+        runtest(function (t)
+            ---@async
+            local function collect_latest(value)
+                if value == 3 then
+                    t:expect(1)
+                else
+                    async.await_cancellation()
+                end
+            end
+            flow.from({ 1, 2, 3 }):collect_latest(collect_latest)
+            t:finish(2)
+        end)
+    )
 
-    -- adapted: verifies upstream error propagation after a value was collected;
-    -- it does not claim cancellation of a suspended collector.
+    -- adapted: yield after emitting so Lua's scheduled collector action runs
+    -- before the source raises its upstream error.
     it(
         "testUpstreamErrorSuspension",
         runtest(function (t)
             local failure = luastd_test.TestException()
             local source = flow.new(function (emit)
                 emit(1)
+                async.yield()
+                async.yield()
                 error(failure, 0)
             end)
             local ok, err = pcall(function ()

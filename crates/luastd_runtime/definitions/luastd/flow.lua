@@ -362,13 +362,13 @@ function Flow:flat_map_merge(fn) end
 
 --- Run `inner` for each value, cancelling the previous inner.
 ---@generic U
----@param fn fun(value: T): luastd.flow.Flow<U>
+---@param fn async fun(value: T): luastd.flow.Flow<U>
 ---@return luastd.flow.Flow<U>
 function Flow:flat_map_latest(fn) end
 
 --- Transform with cancellation of the previous transform.
 ---@generic U
----@param fn fun(emit: fun(value: U), value: T)
+---@param fn async fun(emit: fun(value: U), value: T)
 ---@return luastd.flow.Flow<U>
 function Flow:transform_latest(fn) end
 
@@ -406,8 +406,9 @@ function Flow:chunked(size) end
 ---@return luastd.flow.Flow<T>
 function Flow:conflate() end
 
---- Collect with cancellation of the previous collector (sync: like collect).
----@param fn fun(value: T)
+--- Collect with cancellation of the previous collector when a new value arrives.
+---@async
+---@param fn async fun(value: T)
 function Flow:collect_latest(fn) end
 
 --- Pair values from two flows by index.

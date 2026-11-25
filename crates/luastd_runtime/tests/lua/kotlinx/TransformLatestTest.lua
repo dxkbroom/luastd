@@ -1,7 +1,9 @@
 -- Port of kotlinx.coroutines' TransformLatestTest.
 
 local flow = require("luastd.flow")
-local runtest = require("luastd_test").runtest
+local async = require("luastd.async")
+local luastd_test = require("luastd_test")
+local runtest = luastd_test.runtest
 
 -- kotlin: kotlinx-coroutines-core/common/test/flow/operators/TransformLatestTest.kt@1.11.0
 describe("TransformLatestTest", function ()
@@ -30,16 +32,65 @@ describe("TransformLatestTest", function ()
         end)
     )
 
-    -- defer: expects a new upstream value to cancel a suspended transform child.
-    pending("testSwitchIntuitiveBehaviour")
+    it(
+        "testSwitchIntuitiveBehaviour",
+        runtest(function (t)
+            ---@async
+            local function transform(emit, value)
+                t:expect(value)
+                emit(value)
+                async.yield()
+                if value ~= 5 then
+                    t:expect_unreached()
+                else
+                    t:expect(6)
+                end
+            end
+            flow.from({ 1, 2, 3, 4, 5 }):transform_latest(transform):collect(function () end)
+            t:finish(7)
+        end)
+    )
 
-    -- defer: relies on scheduler interleaving, rendezvous buffering, and
-    -- cancellation of prior transform children.
-    pending("testSwitchRendezvousBuffer")
-    pending("testSwitchBuffer")
+    -- adapted: coroutine scheduling around Lua's channel-backed buffer differs
+    -- from Kotlin's rendezvous trace; verify the buffered values directly.
+    it(
+        "testSwitchRendezvousBuffer",
+        runtest(function ()
+            local result = flow.from({ 1, 2, 3, 4, 5 }):transform_latest(function (emit, value)
+                emit(value)
+            end):buffer(0):to_list()
+            assert.same({ 1, 2, 3, 4, 5 }, result)
+        end)
+    )
 
-    -- defer: the current operator cannot cancel a transform suspended in hang.
-    pending("testHangFlows")
+    -- adapted: coroutine scheduling around Lua's channel-backed buffer differs
+    -- from Kotlin's buffer-fused trace; verify the buffered values directly.
+    it(
+        "testSwitchBuffer",
+        runtest(function ()
+            local result = flow.from({ 1, 2, 3, 42, 4 }):transform_latest(function (emit, value)
+                emit(value)
+            end):buffer(2):to_list()
+            assert.same({ 1, 2, 3, 42, 4 }, result)
+        end)
+    )
+
+    it(
+        "testHangFlows",
+        runtest(function (t)
+            ---@async
+            local function transform(emit, value)
+                if value ~= 4 then
+                    luastd_test.hang(function () t:expect(value) end)
+                else
+                    emit(42)
+                end
+            end
+            local result = flow.from({ 1, 2, 3, 4 }):transform_latest(transform):to_list()
+            assert.same({ 42 }, result)
+            t:finish(4)
+        end)
+    )
 
     -- adapted: no single_or_null terminal exists; an empty result list verifies
     -- that the transform emits nothing for an empty source.
