@@ -7,8 +7,7 @@
 //! the environment concurrently, and the host owns that decision.
 //!
 //! Every function is `---@async`: when deno would prompt it awaits the host's
-//! [`Prompter`](crate::Prompter). The `*_sync` variants never prompt; a
-//! `prompt` state raises `PermissionDenied`.
+//! [`Prompter`](crate::Prompter).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};

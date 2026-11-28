@@ -12,8 +12,7 @@ Kotlin port status (`defer`/`not-applicable`) is bookkeeping until they land.
   composes differently from what already exists.
 - Each feature ships with: an ADR if it changes cancellation/error semantics,
   EmmyLua stubs, Rust tests, and (where applicable) Kotlin port conversions.
-- Async is the blessed path (ADR 0008): every new primitive gets an async
-  form first, `*_sync`/`try_*` variants as the rule requires.
+- Effectful I/O follows the async API rules in `AGENTS.md`.
 - Nothing here is a permanent non-goal. Items previously listed as non-goals
   (cold `Flow`) are treated as large, on-demand work rather than exclusions.
 
