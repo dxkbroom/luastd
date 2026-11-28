@@ -54,6 +54,28 @@ function Writer:write(bytes) end
 ---@async
 function Writer:close() end
 
+--- A bidirectional pseudoterminal. Available with the process-pty feature.
+---@class luastd.process.Terminal
+local Terminal = {}
+
+---@async
+---@param n integer
+---@return string?
+function Terminal:read(n) end
+
+---@async
+---@param bytes string
+function Terminal:write(bytes) end
+
+---@async
+---@param cols integer
+---@param rows integer
+function Terminal:resize(cols, rows) end
+
+--- Close the terminal, terminating and reaping its child if it is still running.
+---@async
+function Terminal:close() end
+
 ---@class luastd.process.Child
 local Child = {}
 
@@ -76,6 +98,10 @@ function Child:stdout() end
 ---@return luastd.process.Reader?
 function Child:stderr() end
 
+--- Get the attached terminal. This method requires the process-pty feature.
+---@return luastd.process.Terminal?
+function Child:terminal() end
+
 --- Iterate piped stdout lines.
 ---@return (async fun(): string?)
 function Child:lines() end
@@ -88,7 +114,7 @@ local process = {}
 --- Start a child owned by the current scope.
 ---@async
 ---@param argv  string[]
----@param opts? luastd.process.Options
+---@param opts? luastd.process.SpawnOptions
 ---@return luastd.process.Child
 function process.spawn(argv, opts) end
 

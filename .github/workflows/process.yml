@@ -20,4 +20,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable
-      - run: cargo +stable test --locked -p luastd_runtime --features vendored,luajit52,env,fs,process --test process
+      - run: cargo +stable test --locked -p luastd_runtime --features vendored,luajit52,env,fs,process-pty --test process

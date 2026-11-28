@@ -4,7 +4,7 @@ mod common;
 
 use std::cell::Cell;
 use std::future::{Future, pending};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Command;
@@ -20,6 +20,7 @@ fn main() {
             std::process::exit(fixture(args.next().as_deref().unwrap_or_default(), args).unwrap())
         }
         Some("--isolated-tests") => isolated_tests(),
+        Some("--smoke") => smoke(Path::new(&args.next().expect("repository path"))),
         Some("--resolution-test") => resolution_test(Path::new(&args.next().unwrap())),
         _ => {
             let executable = std::env::current_exe().unwrap();
@@ -50,6 +51,47 @@ fn main() {
     }
 }
 
+fn smoke(repo: &Path) {
+    let directory = tempfile::tempdir().unwrap();
+    let rt = runtime(permissions::allow_all());
+    install_fixture(&rt, &std::env::current_exe().unwrap(), directory.path());
+    rt.lua()
+        .globals()
+        .set("SMOKE_REPO", repo.to_str().unwrap())
+        .unwrap();
+    evaluate(
+        &rt,
+        r#"
+        local fixture = require("process_fixture")
+        local process = require("luastd.process")
+        local async = require("luastd.async")
+        async.with_timeout(10000, function ()
+            local log = process.pipeline({
+                { "grit", "--json", "log", "-n", "2" },
+                { "jq", "-r", ".commits[].oid" },
+            }, { cwd = SMOKE_REPO, stderr = "inherit" })
+            local history = assert(log:stdout()):read_all()
+            assert(log:wait().success and history:find("%x+"))
+
+            local matches = process.spawn({
+                "rg", "--line-buffered", "--no-heading", "--", "process.pipeline", "docs/process.md",
+            }, { cwd = SMOKE_REPO, stderr = "inherit" })
+            local count = 0
+            for _ in matches:lines() do count = count + 1 end
+            assert(count > 0 and matches:wait().success)
+
+            local tar = process.spawn({ "tar", "-cf", "-", "--", "docs" }, {
+                cwd = SMOKE_REPO, stdout = { file = fixture.redirect }, stderr = "inherit",
+            })
+            assert(tar:wait().success)
+            local archive = process.run({ "tar", "-tf", fixture.redirect })
+            assert(archive.status.success and archive.stdout:find("docs/process.md", 1, true))
+        end)
+    "#,
+    );
+    eprintln!("process smoke checks passed (grit, jq, rg, tar)");
+}
+
 fn isolated_tests() {
     let executable = std::env::current_exe().unwrap();
     let directory = tempfile::tempdir().unwrap();
@@ -75,6 +117,7 @@ fn isolated_tests() {
     "#,
     );
     test_prompts(&executable, directory.path());
+    test_inherited_pipe(&executable, directory.path());
     #[cfg(feature = "fs")]
     test_denied_redirect(&executable, directory.path());
 }
@@ -193,6 +236,50 @@ fn test_denied_redirect(executable: &Path, directory: &Path) {
     assert!(!directory.join("marker").exists());
 }
 
+fn test_inherited_pipe(executable: &Path, directory: &Path) {
+    let release = directory.join("release");
+    let finished = directory.join("finished");
+    let rt = runtime(permissions::allow_all());
+    install_fixture(&rt, executable, directory);
+    evaluate(
+        &rt,
+        r#"
+        local fixture = require("process_fixture")
+        local process = require("luastd.process")
+        local async = require("luastd.async")
+        local endpoint = async.scope(function ()
+            local child = process.spawn({
+                fixture.exe, "--fixture", "spawn-holder", fixture.release, fixture.finished,
+            })
+            assert(child:wait().success)
+            local output = assert(child:stdout())
+            local started = async.completable_deferred()
+            async.launch(function ()
+                started:complete()
+                assert(output:read(1) == nil)
+            end)
+            async.await(started)
+            return output
+        end)
+        assert(endpoint:read(1) == nil)
+    "#,
+    );
+    drop(rt);
+    assert!(
+        !finished.exists(),
+        "scope cleanup waited for a descendant's EOF"
+    );
+    std::fs::write(release, b"done").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !finished.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "descendant did not exit"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn runtime(perms: luastd_runtime::deno_permissions::PermissionsContainer) -> Runtime {
     Runtime::builder()
         .permissions(perms)
@@ -208,8 +295,12 @@ fn install_fixture(rt: &Runtime, executable: &Path, directory: &Path) {
         fixture.set("exe", executable.to_str().unwrap())?;
         fixture.set("directory", directory.to_str().unwrap())?;
         fixture.set("fs", cfg!(feature = "fs"))?;
+        fixture.set("pty", cfg!(feature = "process-pty"))?;
+        fixture.set("posix", cfg!(unix))?;
         fixture.set("name", executable.file_name().unwrap().to_str().unwrap())?;
         fixture.set("marker", directory.join("marker").to_str().unwrap())?;
+        fixture.set("release", directory.join("release").to_str().unwrap())?;
+        fixture.set("finished", directory.join("finished").to_str().unwrap())?;
         fixture.set("redirect", directory.join("redirect.bin").to_str().unwrap())?;
         fixture.set(
             "invalid_exe",
@@ -268,6 +359,46 @@ fn fixture(mode: &str, mut args: impl Iterator<Item = String>) -> io::Result<i32
         "exit" => return Ok(args.next().unwrap().parse().unwrap()),
         "wait-eof" => {
             input.read_to_end(&mut Vec::new())?;
+        }
+        "spawn-holder" => {
+            let release = args.next().unwrap();
+            let finished = args.next().unwrap();
+            // The descendant inherits this fixture's stdout and leaves it open.
+            #[allow(clippy::zombie_processes)]
+            // This fixture deliberately leaves a descendant alive.
+            let child = Command::new(std::env::current_exe()?)
+                .args(["--fixture", "hold", &release, &finished])
+                .spawn()?;
+            drop(child);
+        }
+        "hold" => {
+            let release = args.next().unwrap();
+            let finished = args.next().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !Path::new(&release).exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            std::fs::write(finished, b"finished")?;
+        }
+        "tty" | "tty-park" => {
+            if !input.is_terminal() || !output.is_terminal() || !io::stderr().is_terminal() {
+                return Ok(22);
+            }
+            writeln!(output, "tty-ready")?;
+            output.flush()?;
+            if mode == "tty-park" {
+                loop {
+                    std::thread::park();
+                }
+            }
+            let mut line = String::new();
+            input.read_line(&mut line)?;
+            writeln!(output, "reply:{}", line.trim_end())?;
+            #[cfg(all(unix, feature = "process-pty"))]
+            {
+                let size = rustix::termios::tcgetwinsize(io::stdout())?;
+                writeln!(output, "size:{}x{}", size.ws_col, size.ws_row)?;
+            }
         }
         "park" => loop {
             std::thread::park();

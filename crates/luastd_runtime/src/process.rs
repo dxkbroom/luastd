@@ -12,8 +12,8 @@ use deno_permissions::{
 };
 use luastd::path::PathLua;
 use mlua::{Lua, LuaString, Result, Table, UserData, UserDataMethods, Value};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +26,10 @@ use crate::scheduler::{self, cancellable};
 use crate::env::EnvOverlay;
 
 mod pipeline;
+#[cfg(feature = "process-pty")]
+mod terminal;
+#[cfg(windows)]
+mod windows_pipes;
 
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -71,6 +75,13 @@ fn io_error(operation: &str, error: impl std::fmt::Display) -> LuaError {
     LuaError::new("ProcessError", format!("{operation}: {error}"))
 }
 
+fn table(value: Value, message: &'static str) -> Result<Table> {
+    match value {
+        Value::Table(table) => Ok(table),
+        _ => Err(invalid(message).into()),
+    }
+}
+
 fn array(table: Table) -> Result<Vec<Value>> {
     let len = table.raw_len();
     let mut values = vec![Value::Nil; len];
@@ -107,8 +118,8 @@ fn path(value: Value) -> Result<PathBuf> {
     }
 }
 
-fn argv(values: Table) -> Result<Vec<String>> {
-    let args = array(values)?
+fn argv(values: Value) -> Result<Vec<String>> {
+    let args = array(table(values, "expected an argv array")?)?
         .into_iter()
         .map(text)
         .collect::<Result<Vec<_>>>()?;
@@ -118,6 +129,36 @@ fn argv(values: Table) -> Result<Vec<String>> {
         );
     }
     Ok(args)
+}
+
+enum ParentPipe {
+    #[cfg(windows)]
+    Windows(tokio::net::windows::named_pipe::NamedPipeClient),
+}
+
+impl ParentPipe {
+    fn reader(self, closed: CancellationToken) -> Reader {
+        let _ = closed;
+        match self {
+            #[cfg(windows)]
+            Self::Windows(pipe) => Reader::new(pipe, closed),
+        }
+    }
+
+    fn writer(self, closed: CancellationToken) -> Writer {
+        let _ = closed;
+        match self {
+            #[cfg(windows)]
+            Self::Windows(pipe) => Writer::new(pipe, closed),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ParentPipes {
+    stdin: Option<ParentPipe>,
+    stdout: Option<ParentPipe>,
+    stderr: Option<ParentPipe>,
 }
 
 #[derive(Clone)]
@@ -185,8 +226,14 @@ impl Stream {
         Ok(())
     }
 
-    async fn stdio(&self, input: bool) -> Result<Stdio> {
-        Ok(match self {
+    async fn stdio(&self, input: bool) -> Result<(Stdio, Option<ParentPipe>)> {
+        #[cfg(windows)]
+        if matches!(self, Self::Pipe | Self::Bytes(_)) {
+            let (child, parent) =
+                windows_pipes::pipe(input).map_err(|err| io_error("create process pipe", err))?;
+            return Ok((child, Some(ParentPipe::Windows(parent))));
+        }
+        let child = match self {
             Self::Ignore => Stdio::null(),
             Self::Inherit => Stdio::inherit(),
             Self::Pipe | Self::Bytes(_) => Stdio::piped(),
@@ -202,7 +249,8 @@ impl Stream {
                         .await,
                 )
             }
-        })
+        };
+        Ok((child, None))
     }
 }
 
@@ -214,10 +262,12 @@ struct Options {
     stdout: Stream,
     stderr: Stream,
     limit: usize,
+    #[cfg(feature = "process-pty")]
+    terminal: Option<terminal::Size>,
 }
 
 impl Options {
-    fn parse(table: Option<Table>, capture: bool) -> Result<Self> {
+    fn parse(value: Value, capture: bool) -> Result<Self> {
         let mut options = Self {
             cwd: None,
             env: Vec::new(),
@@ -230,8 +280,21 @@ impl Options {
                 Stream::Ignore
             },
             limit: MAX_OUTPUT_BYTES,
+            #[cfg(feature = "process-pty")]
+            terminal: None,
         };
-        if let Some(table) = table {
+        if !value.is_nil() {
+            let table = table(value, "expected a process options table")?;
+            #[cfg(feature = "process-pty")]
+            if !table.raw_get::<Value>("terminal")?.is_nil() {
+                for stream in ["stdin", "stdout", "stderr"] {
+                    if !table.raw_get::<Value>(stream)?.is_nil() {
+                        return Err(
+                            invalid("terminal cannot be combined with stream options").into()
+                        );
+                    }
+                }
+            }
             for pair in table.pairs::<String, Value>() {
                 let (key, value) = pair?;
                 match key.as_str() {
@@ -254,6 +317,10 @@ impl Options {
                     "stdin" => options.stdin = Stream::parse(value, Stream::Ignore, true)?,
                     "stdout" => options.stdout = Stream::parse(value, Stream::Pipe, false)?,
                     "stderr" => options.stderr = Stream::parse(value, options.stderr, false)?,
+                    #[cfg(feature = "process-pty")]
+                    "terminal" if !capture => {
+                        options.terminal = Some(terminal::Size::parse(value)?)
+                    }
                     "max_output_bytes" if capture => {
                         options.limit = match value {
                             Value::Integer(value) => usize::try_from(value).ok(),
@@ -326,7 +393,7 @@ async fn resolve(
                 which::which_global(path)
                     .map_err(|err| io_error(&format!("resolve {name}"), err))?
             };
-            Ok::<_, LuaError>(executable)
+            std::path::absolute(executable).map_err(|err| io_error("resolve executable", err))
         }),
     )
     .await
@@ -340,6 +407,10 @@ async fn resolve(
     {
         return Err(invalid("batch files require an explicit command interpreter").into());
     }
+    // Use the authorization parser's normalization for the actual launch too.
+    let executable = PathQueryDescriptor::new_known_absolute(Cow::Owned(executable))
+        .into_descriptor()
+        .into_path_buf();
     let target = executable
         .to_str()
         .ok_or_else(|| invalid("executable path must be UTF-8"))?;
@@ -473,7 +544,7 @@ impl UserData for Reader {
 }
 
 struct WriterState {
-    pipe: Mutex<Option<ChildStdin>>,
+    pipe: Mutex<Option<Box<dyn AsyncWrite + Unpin>>>,
     closed: CancellationToken,
 }
 
@@ -484,6 +555,16 @@ struct Writer {
 }
 
 impl Writer {
+    fn new(pipe: impl AsyncWrite + Unpin + 'static, closed: CancellationToken) -> Self {
+        Self {
+            state: Rc::new(WriterState {
+                pipe: Mutex::new(Some(Box::new(pipe))),
+                closed,
+            }),
+            _owner: None,
+        }
+    }
+
     async fn write(&self, bytes: &[u8]) -> Result<()> {
         let mut pipe = self
             .state
@@ -496,7 +577,7 @@ impl Writer {
         tokio::select! {
             biased;
             () = self.state.closed.cancelled() => Err(io_error("write process input", "closed pipe").into()),
-            result = pipe.write_all(bytes) => result.map_err(|err| io_error("write process input", err).into()),
+            result = async { pipe.write_all(bytes).await?; pipe.flush().await } => result.map_err(|err| io_error("write process input", err).into()),
         }
     }
 
@@ -529,6 +610,8 @@ pub(crate) struct ChildState {
     stop: CancellationToken,
     close_pipes: CancellationToken,
     result: RefCell<Option<std::result::Result<ExitStatus, String>>>,
+    #[cfg(feature = "process-pty")]
+    terminal: Option<terminal::TerminalState>,
     done: Notify,
     stdin: Option<Writer>,
     stdout: Option<Reader>,
@@ -536,41 +619,92 @@ pub(crate) struct ChildState {
 }
 
 impl ChildState {
-    fn register(owner: &scheduler::Node, stop: CancellationToken, mut child: Child) -> Rc<Self> {
-        let close_pipes = CancellationToken::new();
-        let state = Rc::new(Self {
-            pid: child.id().expect("fresh child has a process ID"),
+    fn new(pid: u32, stop: CancellationToken) -> Self {
+        Self {
+            pid,
             stop,
-            close_pipes: close_pipes.clone(),
+            close_pipes: CancellationToken::new(),
             result: RefCell::default(),
             done: Notify::new(),
-            stdin: child.stdin.take().map(|pipe| Writer {
-                state: Rc::new(WriterState {
-                    pipe: Mutex::new(Some(pipe)),
-                    closed: close_pipes.child_token(),
-                }),
-                _owner: None,
-            }),
-            stdout: child
-                .stdout
-                .take()
-                .map(|pipe| Reader::new(pipe, close_pipes.clone())),
-            stderr: child
-                .stderr
-                .take()
-                .map(|pipe| Reader::new(pipe, close_pipes.clone())),
-        });
-        owner.own_process(&state);
-        let supervisor = state.clone();
-        tokio::task::spawn_local(async move {
-            let result = tokio::select! {
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            #[cfg(feature = "process-pty")]
+            terminal: None,
+        }
+    }
+
+    fn register(
+        owner: &scheduler::Node,
+        stop: CancellationToken,
+        child: Child,
+        pipes: ParentPipes,
+    ) -> Rc<Self> {
+        Self::register_native(owner, stop, child, pipes, |_| {})
+    }
+
+    fn register_native(
+        owner: &scheduler::Node,
+        stop: CancellationToken,
+        mut child: Child,
+        pipes: ParentPipes,
+        configure: impl FnOnce(&mut Self),
+    ) -> Rc<Self> {
+        let mut state = Self::new(
+            child.id().expect("fresh child has a process ID"),
+            stop.clone(),
+        );
+        let close_pipes = &state.close_pipes;
+        state.stdin = pipes
+            .stdin
+            .map(|pipe| pipe.writer(close_pipes.child_token()))
+            .or_else(|| {
+                child
+                    .stdin
+                    .take()
+                    .map(|pipe| Writer::new(pipe, close_pipes.child_token()))
+            });
+        state.stdout = pipes
+            .stdout
+            .map(|pipe| pipe.reader(close_pipes.clone()))
+            .or_else(|| {
+                child
+                    .stdout
+                    .take()
+                    .map(|pipe| Reader::new(pipe, close_pipes.clone()))
+            });
+        state.stderr = pipes
+            .stderr
+            .map(|pipe| pipe.reader(close_pipes.clone()))
+            .or_else(|| {
+                child
+                    .stderr
+                    .take()
+                    .map(|pipe| Reader::new(pipe, close_pipes.clone()))
+            });
+        configure(&mut state);
+        state.supervise(owner, async move {
+            tokio::select! {
                 biased;
                 value = child.wait() => value,
-                () = supervisor.stop.cancelled() => {
+                () = stop.cancelled() => {
                     let kill = child.start_kill();
                     child.wait().await.and_then(|status| kill.map(|()| status))
                 }
-            };
+            }
+        })
+    }
+
+    fn supervise(
+        self,
+        owner: &scheduler::Node,
+        wait: impl std::future::Future<Output = io::Result<ExitStatus>> + 'static,
+    ) -> Rc<Self> {
+        let state = Rc::new(self);
+        owner.own_process(&state);
+        let supervisor = state.clone();
+        tokio::task::spawn_local(async move {
+            let result = wait.await;
             *supervisor.result.borrow_mut() = Some(result.map_err(|error| error.to_string()));
             supervisor.done.notify_waiters();
         });
@@ -597,6 +731,10 @@ impl ChildState {
 
     pub(crate) fn stop(&self) {
         self.close_pipes.cancel();
+        #[cfg(feature = "process-pty")]
+        if let Some(terminal) = &self.terminal {
+            terminal.closed.cancel();
+        }
         self.kill();
     }
 
@@ -608,6 +746,10 @@ impl ChildState {
             output.state.pipe.lock().await.take();
         }
         let _ = self.wait().await;
+        #[cfg(feature = "process-pty")]
+        if let Some(terminal) = &self.terminal {
+            terminal.close().await;
+        }
     }
 
     async fn wait(&self) -> Result<ExitStatus> {
@@ -658,6 +800,14 @@ impl UserData for ProcessHandle {
                     .ok_or_else(LuaError::cancelled)??,
             )
         });
+        #[cfg(feature = "process-pty")]
+        methods.add_method("terminal", |_, this, ()| {
+            Ok(this
+                .state
+                .terminal
+                .as_ref()
+                .map(|_| terminal::Terminal(this.state.clone())))
+        });
         methods.add_method("stdin", |_, this, ()| {
             Ok(this.expose_input.then(|| this.state.input()).flatten())
         });
@@ -683,9 +833,13 @@ async fn spawn(
     opts: &mut Options,
 ) -> Result<Rc<ChildState>> {
     let executable = resolve(lua, perms, &args[0], opts.cwd.as_deref()).await?;
+    #[cfg(feature = "process-pty")]
+    if let Some(size) = opts.terminal {
+        return terminal::spawn(lua, executable, &args[1..], opts, size).await;
+    }
     opts.authorize_streams(lua, perms).await?;
     let mut command = opts.command(lua, executable, &args[1..]);
-    let streams = cancellable(lua, async {
+    let ((stdin, input), (stdout, output), (stderr, errors)) = cancellable(lua, async {
         Ok::<_, mlua::Error>((
             opts.stdin.stdio(true).await?,
             opts.stdout.stdio(false).await?,
@@ -694,10 +848,19 @@ async fn spawn(
     })
     .await
     .ok_or_else(LuaError::cancelled)??;
-    command.stdin(streams.0).stdout(streams.1).stderr(streams.2);
+    command.stdin(stdin).stdout(stdout).stderr(stderr);
     let (owner, token) = scheduler::process_owner(lua)?;
     let child = command.spawn().map_err(|err| io_error("spawn", err))?;
-    Ok(ChildState::register(&owner, token, child))
+    Ok(ChildState::register(
+        &owner,
+        token,
+        child,
+        ParentPipes {
+            stdin: input,
+            stdout: output,
+            stderr: errors,
+        },
+    ))
 }
 
 async fn send_input(child: &ChildState, options: &Options) -> Result<()> {
@@ -728,12 +891,7 @@ async fn capture(reader: Option<&Reader>, limit: usize) -> Result<Option<Vec<u8>
     }
 }
 
-async fn run(
-    lua: &Lua,
-    perms: &PermissionsContainer,
-    args: Table,
-    opts: Option<Table>,
-) -> Result<Table> {
+async fn run(lua: &Lua, perms: &PermissionsContainer, args: Value, opts: Value) -> Result<Table> {
     let args = argv(args)?;
     let mut opts = Options::parse(opts, true)?;
     let child = spawn(lua, perms, args, &mut opts).await?;
@@ -777,7 +935,7 @@ impl EffectModule for Process {
         let perms = permissions.clone();
         module.set(
             "spawn",
-            lua.create_async_function(move |lua, (args, opts): (Table, Option<Table>)| {
+            lua.create_async_function(move |lua, (args, opts): (Value, Value)| {
                 let perms = perms.clone();
                 async move {
                     let mut opts = Options::parse(opts, false)?;
@@ -794,7 +952,7 @@ impl EffectModule for Process {
         let perms = permissions.clone();
         module.set(
             "run",
-            lua.create_async_function(move |lua, (args, opts): (Table, Option<Table>)| {
+            lua.create_async_function(move |lua, (args, opts): (Value, Value)| {
                 let perms = perms.clone();
                 async move { run(&lua, &perms, args, opts).await }
             })?,
@@ -802,7 +960,7 @@ impl EffectModule for Process {
         let perms = permissions.clone();
         module.set(
             "try_run",
-            lua.create_async_function(move |lua, (args, opts): (Table, Option<Table>)| {
+            lua.create_async_function(move |lua, (args, opts): (Value, Value)| {
                 let perms = perms.clone();
                 async move {
                     match run(&lua, &perms, args, opts).await {
@@ -825,7 +983,7 @@ impl EffectModule for Process {
         let perms = permissions.clone();
         module.set(
             "pipeline",
-            lua.create_async_function(move |lua, (commands, opts): (Table, Option<Table>)| {
+            lua.create_async_function(move |lua, (commands, opts): (Value, Value)| {
                 let perms = perms.clone();
                 async move { pipeline::spawn(&lua, &perms, commands, opts).await }
             })?,
