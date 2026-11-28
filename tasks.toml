@@ -31,7 +31,7 @@ arg "<TARGET>" default="luajit52" {
   choices "luajit52" "luajit" "lua52" "lua53" "lua54" "lua55"
 }
 """
-run = ["rumdl check", "tombi check", "uv run --project xtasks ruff check xtasks/", "cargo clippy --workspace --all-targets --features=luastd_lua/$usage_target,luastd_runtime/env -- -D warnings", "emmylua_check . --warnings-as-errors"]
+run = ["rumdl check", "tombi check", "uv run --project xtasks ruff check xtasks/", "cargo clippy --workspace --all-targets --features=luastd_lua/$usage_target,luastd_runtime/env,luastd_runtime/fs,luastd_runtime/process -- -D warnings", "emmylua_check . --warnings-as-errors"]
 
 [example]
 description = "Run the luastd_runtime hello example (vendored LuaJIT 5.2-compat)"
@@ -73,7 +73,7 @@ run = """
 set -xeuo pipefail
 # Default members only: luastd_lua forces mlua's `module`, which cannot link
 # test binaries. lux builds luastd_lua itself (lux.toml).
-cargo test --features "luastd/$usage_target,luastd_runtime/env"
+cargo test --features "luastd/$usage_target,luastd_runtime/env,luastd_runtime/fs,luastd_runtime/process"
 case "$usage_target" in
   # lux builds jit52 with mlua's `luajit` feature anyway, and has no luajit52
   # interpreter here (its busted wrapper falls back to /usr/bin/lua).

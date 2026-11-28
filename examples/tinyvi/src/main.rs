@@ -167,7 +167,7 @@ fn main() -> io::Result<()> {
                                             let code = format!(
                                                 r#"
                                                 local process = require("luastd.process")
-                                                local h = process.spawn("grep", {{ "-rn", {pat:?}, "." }})
+                                                local h = process.spawn({{ "rg", "--no-heading", "--", {pat:?}, "." }})
                                                 local res = {{}}
                                                 for line in h:lines() do table.insert(res, line) end
                                                 h:wait()
