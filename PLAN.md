@@ -76,7 +76,6 @@ async.throttle(ms, fn)
 async.finally(fn, cleanup)      -- cleanup also runs on cancellation (ADR 0005)
 
 fs.read(p) / fs.write(p, s) / fs.list(p) / fs.stat(p)   -- ---@async, raise luastd.FsError
-fs.read_sync(p) ...                                      -- blocking, for startup config
 fs.try_read(p)                  -- ---@return_overload true, string / false, luastd.FsError
 process.run(cmd, args, opts)    -- { code, stdout, stderr }, ---@async
 process.spawn(cmd, args, opts)  -- Process: lines() -> Channel, wait(), kill()
@@ -121,7 +120,7 @@ Bottom to top. Each layer builds, passes `mise run test` and `mise run lint`.
    timeout, delay, debounce, throttle, finally, cancellation-aware `pcall`
    (ADR 0005). Done: cancellation through `pcall`, sibling cancellation and
    supervisor isolation are tested.
-7. **`luastd/fs`** - async `luastd.fs`, `*_sync` and `try_*` variants,
+7. **`luastd/fs`** - async `luastd.fs` and `try_*` forms,
    structured errors. Done: permission denial and `return_overload` stubs checked.
 8. **`luastd/tinyvi`** - `luastd.process` and the `tinyvi` example.
    Done: grep, `:bd` cancellation, prompts and autosave work by hand.

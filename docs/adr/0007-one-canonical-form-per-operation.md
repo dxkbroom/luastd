@@ -27,9 +27,8 @@ A non-canonical form is acceptable only when it does one of these:
   `async.join(job)` did (ADR 0008).
 - **Binds differently.** An explicit-receiver form next to a current-context
   form, such as `scope:launch` next to `async.launch`.
-- **Reads its blocking or failure mode in its name.** `*_sync` for a variant
-  that never waits and `try_*` for one that returns `ok, value | err` (see the
-  `AGENTS.md` constraints).
+- **Returns failures as values.** A `try_*` form returns `ok, value | err`
+  (see the `AGENTS.md` constraints).
 - **Trades setup for reuse.** A one-shot helper next to a reusable object,
   such as `formatx.format` next to `formatx.new(..):render`.
 - **Is operator sugar for a method.** A metamethod such as `p / "x"` or `a < b`
@@ -58,7 +57,6 @@ explicitly ("not the same as ...").
 | Cleanup | `async.finally(body, cleanup)`, `scope:on_cancel(fn)` | No: different triggers | `async.finally` |
 | Time limit | `async.with_timeout(ms, fn)`, `delay` + `cancel` | No: error kind | `async.with_timeout` |
 | Still running? | `async.is_active()`, `async.current():is_active()` | No: during cleanup | `async.is_active()` |
-| Environment | `env.get(n)`, `env.get_sync(n)` (each op) | No: waiting | `env.get` |
 | Variable set? | `env.has(n)`, `env.get(n) ~= nil` | Yes | `env.has` |
 | Inspect an error | `err.kind` and fields, `tostring(err)` | No: text only | Fields |
 | Format | `formatx.format(t, ...)`, `formatx.new(t):render(...)` | Yes (one parse vs reuse) | `format` one-shot, `new` to reuse |
@@ -186,10 +184,7 @@ to ask about a particular scope.
 ### Effect variants
 
 `env.get` and the other plain functions are `---@async` and wait for the
-host's prompt when a permission is undecided. `env.get_sync` and the other
-`*_sync` functions never wait: an undecided permission raises
-`PermissionDenied`. Use the async form (async is the blessed path) and `*_sync`
-only where waiting is impossible, such as startup configuration. `env.has(n)`
+host's prompt when a permission is undecided. `env.has(n)`
 and `env.get(n) ~= nil` check the same permission and agree; `has` states the
 intent.
 

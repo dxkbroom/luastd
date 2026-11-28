@@ -3,8 +3,7 @@
 //! Spawns child processes through permission checks. Every command name is
 //! checked against the host's `run` permission. The plain functions are
 //! `---@async`: when the host has not decided yet they await the host's
-//! [`Prompter`](crate::Prompter). The `*_sync` variants never prompt; an
-//! undecided permission raises `PermissionDenied`.
+//! [`Prompter`](crate::Prompter).
 
 use std::cell::RefCell;
 use std::rc::Rc;

@@ -94,12 +94,12 @@ Run `mise run fmt` and `mise run lint` before committing.
 - **Cancellation is not catchable by `pcall`** (ADR 0005).
 - **Errors are `luastd.Error` tables** that keep their identity through Rust
   frames (ADR 0006); raise from Rust with `Err(LuaError::new(..).into())`.
-- **Async is the blessed path.** Effect functions are `---@async` and raise
-  structured errors; blocking variants are named `*_sync`; `try_*` variants
+- **Effectful I/O is async.** Effect functions are `---@async` and raise
+  structured errors. `try_*` variants
   return `ok, value | err`, are annotated with `---@return_overload` and never
   catch cancellation (ADR 0005, ADR 0008).
 - **One canonical form per operation** (ADR 0007). Add another spelling only
-  when it composes differently (prefix form, explicit receiver, `*_sync` or
+  when it composes differently (prefix form, explicit receiver,
   `try_*`, one-shot helper, operator); stubs mark the canonical form and
   cross-link the other.
 - **luastd's own Lua is plain 5.1 + LuaJIT.** Stubs, specs and helpers must not

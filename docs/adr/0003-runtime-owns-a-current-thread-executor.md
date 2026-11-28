@@ -28,7 +28,7 @@ host's own main loop runs as one more local task on it:
   coroutines run between iterations on the same thread.
 - A host that already runs a multi-thread tokio runtime gives luastd its own
   thread and talks to it over channels.
-- Blocking work (`*_sync`, CPU-heavy calls) uses `spawn_blocking` and hands the
+- Blocking OS work and CPU-heavy calls use `spawn_blocking` and hands the
   result back to the Lua thread.
 
 ## Note: the root scope
