@@ -1,6 +1,9 @@
 //! tinyvi — a small ratatui modal editor exercising luastd.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io;
+use std::rc::Rc;
 
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind};
 use futures::StreamExt;
@@ -19,6 +22,13 @@ struct Editor {
     status: String,
     mode: Mode,
     command: String,
+}
+
+#[derive(Default)]
+struct Search {
+    matches: VecDeque<String>,
+    count: usize,
+    status: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -56,7 +66,7 @@ fn main() -> io::Result<()> {
 
     let mut editor = Editor::new();
 
-    rt.run(async |lua| {
+    let outcome = rt.run(async |lua| {
         let mut events = EventStream::new();
         let mut tick = interval(Duration::from_millis(100));
         lua.load(
@@ -74,6 +84,49 @@ fn main() -> io::Result<()> {
         )
         .exec_async()
         .await?;
+
+        let search = Rc::new(RefCell::new(Search::default()));
+        let add_match = {
+            let search = search.clone();
+            lua.create_function(move |_, line: mlua::LuaString| {
+                let mut search = search.borrow_mut();
+                search.count += 1;
+                if search.matches.len() == 12 {
+                    search.matches.pop_front();
+                }
+                search.matches.push_back(line.to_string_lossy());
+                Ok(())
+            })?
+        };
+        let finish_search = {
+            let search = search.clone();
+            lua.create_function(move |_, message: Option<String>| {
+                let mut search = search.borrow_mut();
+                search.status = Some(message.unwrap_or_else(|| format!("grep: {} matches", search.count)));
+                Ok(())
+            })?
+        };
+        let start_search: mlua::Function = lua.load(r#"
+            local async = require("luastd.async")
+            local process = require("luastd.process")
+            local current
+            return function(query, add_match, finish)
+                if current then current:cancel() end
+                current = async.launch(function ()
+                    local ok, err = pcall(function ()
+                        local child = process.spawn({
+                            "rg", "--line-buffered", "--no-heading", "--color", "never", "--", query, ".",
+                        })
+                        for line in child:lines() do add_match(line) end
+                        local status = child:wait()
+                        if not status.success and status.code ~= 1 then
+                            error("ripgrep exited with " .. tostring(status.code))
+                        end
+                    end)
+                    if ok then finish() else finish(tostring(err)) end
+                end)
+            end
+        "#).eval()?;
 
         let tinyvi = lua.create_table()?;
         let commands: Table = lua.create_table()?;
@@ -99,9 +152,11 @@ fn main() -> io::Result<()> {
         loop {
             terminal
                 .draw(|f| {
+                    let search = search.borrow();
+                    let search_height = search.matches.len().min(f.area().height.saturating_sub(2) as usize);
                     let chunks = Layout::default()
                         .direction(Direction::Vertical)
-                        .constraints([Constraint::Min(1), Constraint::Length(1)])
+                        .constraints([Constraint::Min(1), Constraint::Length(search_height as u16), Constraint::Length(1)])
                         .split(f.area());
                     let text = Text::from(
                         editor
@@ -112,14 +167,28 @@ fn main() -> io::Result<()> {
                             .collect::<Vec<_>>(),
                     );
                     f.render_widget(Paragraph::new(text), chunks[0]);
+                    if search_height > 0 {
+                        let matches: Text = search.matches.iter()
+                            .skip(search.matches.len() - search_height)
+                            .map(|line| Line::from(line.as_str()))
+                            .collect();
+                        f.render_widget(Paragraph::new(matches).style(Style::default().fg(Color::Cyan)), chunks[1]);
+                    }
                     let status = match editor.mode {
-                        Mode::Normal => format!("-- NORMAL -- {}", editor.status),
+                        Mode::Normal => {
+                            let status = if editor.status == "grep: searching" {
+                                search.status.as_deref().unwrap_or(&editor.status)
+                            } else {
+                                &editor.status
+                            };
+                            format!("-- NORMAL -- {status}")
+                        }
                         Mode::Insert => format!("-- INSERT -- {}", editor.status),
                         Mode::Command => format!(":{}", editor.command),
                     };
                     f.render_widget(
                         Paragraph::new(status).style(Style::default().fg(Color::Yellow)),
-                        chunks[1],
+                        chunks[2],
                     );
                 })
                 .map_err(mlua::Error::external)?;
@@ -164,24 +233,9 @@ fn main() -> io::Result<()> {
                                         if cmd == "q" {
                                             break;
                                         } else if let Some(pat) = cmd.strip_prefix("grep ") {
-                                            let code = format!(
-                                                r#"
-                                                local process = require("luastd.process")
-                                                local h = process.spawn({{ "rg", "--no-heading", "--", {pat:?}, "." }})
-                                                local res = {{}}
-                                                for line in h:lines() do table.insert(res, line) end
-                                                h:wait()
-                                                _G.__tinyvi_grep = res
-                                                "#,
-                                            );
-                                            let mut results = Vec::new();
-                                            if lua.load(code.clone()).exec_async().await.is_ok()
-                                                && let Ok(t) = lua.globals().get::<Table>("__tinyvi_grep") {
-                                                    for s in t.sequence_values::<String>().flatten() { results.push(s); }
-                                                }
-                                            editor.status = format!("grep: {} results", results.len());
-                                            // store for display
-                                            let _ = results;
+                                            *search.borrow_mut() = Search::default();
+                                            editor.status = "grep: searching".into();
+                                            start_search.call::<()>((pat, add_match.clone(), finish_search.clone()))?;
                                         } else {
                                             let cmds: Option<Table> = lua.globals().get::<Table>("tinyvi").ok().and_then(|t: Table| t.get::<Table>("commands").ok());
                                             if let Some(cmds) = cmds {
@@ -209,12 +263,18 @@ fn main() -> io::Result<()> {
             }
         }
 
-        crossterm::terminal::disable_raw_mode().map_err(mlua::Error::external)?;
-        crossterm::execute!(terminal.backend_mut(), crossterm::terminal::LeaveAlternateScreen).map_err(mlua::Error::external)?;
-        terminal.show_cursor().map_err(mlua::Error::external)?;
+        luastd_runtime::cancel_jobs(&lua);
         Ok(())
-    })
-    .map_err(|e| io::Error::other(e.to_string()))?;
+    });
 
-    Ok(())
+    let raw_mode = crossterm::terminal::disable_raw_mode();
+    let screen = crossterm::execute!(
+        terminal.backend_mut(),
+        crossterm::terminal::LeaveAlternateScreen
+    );
+    let cursor = terminal.show_cursor();
+    outcome.map_err(|err| io::Error::other(err.to_string()))?;
+    raw_mode?;
+    screen?;
+    cursor
 }
