@@ -79,6 +79,7 @@ fs.read(p) / fs.write(p, s) / fs.list(p) / fs.stat(p)   -- ---@async, raise luas
 fs.try_read(p)                  -- ---@return_overload true, string / false, luastd.FsError
 process.run(argv, opts)         -- { status, stdout, stderr }, ---@async
 process.spawn(argv, opts)       -- live child: lines(), wait(), kill()
+process.pipeline(stages, opts)  -- connected children with per-stage status
 ```
 
 Errors are tables with `kind`, `message` and context such as `path`; a denied
