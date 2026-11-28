@@ -5,7 +5,7 @@ The Python xtasks use Tree-sitter to read Lua port specs and Kotlin test sources
 their parser libraries on first use. The package is locked in
 `xtasks/uv.lock`; parser libraries have a separate local cache.
 
-If Kotlin inventory checks are added to CI, account for that cache explicitly:
+If CI is added later, account for that cache explicitly:
 
 - Allow network access during the first parser load, or download the `lua` and
   `kotlin` grammars during setup.
@@ -18,6 +18,3 @@ If Kotlin inventory checks are added to CI, account for that cache explicitly:
 
 The current local workflow relies on the language pack's default cache and does
 not configure a CI cache or parser prefetch step.
-
-The process integration workflow runs the self-spawning fixture suite and PTY
-checks on Linux, macOS, and Windows. Those tests use no Kotlin parser cache.
