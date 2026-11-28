@@ -88,10 +88,30 @@ A hot stream between coroutines where `send` and `receive` suspend; values are
 produced whether or not anyone collects them.
 _Avoid_: Queue, pipe, event bus
 
+**Select clause**:
+An operation and handler submitted to a selection. The selected operation
+commits and its handler supplies the selection result.
+_Avoid_: Future, async callback
+
 **Flow**:
 A cold stream that runs its producer only when collected, with operators such as
-`map`, `filter` and `collect`. Not built yet; tracked in [#1](https://github.com/dxkbroom/luastd/issues/1).
+`map`, `filter` and `collect`.
 _Avoid_: Observable, stream, iterator
+
+**SharedFlow**:
+A hot flow that broadcasts emissions to subscribers and can replay recent
+values to new subscribers.
+_Avoid_: Channel, queue
+
+**StateFlow**:
+A hot flow whose current value is available immediately and whose subscribers
+receive updates with equality conflation.
+_Avoid_: State variable, event bus
+
+**Sharing policy**:
+The rule that decides when a shared upstream collection starts or stops and
+when its replay expires.
+_Avoid_: Subscription, coroutine context
 
 ### API
 
