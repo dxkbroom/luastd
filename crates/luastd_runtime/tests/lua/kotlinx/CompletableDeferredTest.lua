@@ -9,6 +9,7 @@ local function assert_fresh(deferred)
     assert.is_false(deferred:is_completed())
 end
 
+---@async
 local function assert_complete_ok(deferred, value)
     assert.is_false(deferred:is_active())
     assert.is_false(deferred:is_cancelled())
@@ -188,7 +189,7 @@ describe("CompletableDeferredTest", function ()
             async.yield()
             local parent_ok = async.try_await(parent)
             assert.is_false(parent_ok)
-            async.try_await(child)
+            async.join(child)
             assert.is_true(parent:is_completed())
             t:finish(6)
         end)

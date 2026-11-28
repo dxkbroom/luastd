@@ -188,14 +188,54 @@ describe("SupervisorTest", function ()
         end)
     )
 
-    -- defer: a standalone `SupervisorJob()` parent and deferred parent links
-    -- are not part of the current API.
+    -- not-applicable: Kotlin exposes the parent's exception as the cancelled
+    -- deferred's cancellation cause. luastd reports the original failure at
+    -- the owning scope and reports JobCancelled when awaiting a cancelled job.
     pending("testAsyncCancellation")
 
-    -- defer: no standalone `Job()` parent or `SupervisorJob(parent)`.
-    pending("testSupervisorWithParentCancelNormally")
-    -- defer: no standalone `Job()` parent or `SupervisorJob(parent)`.
-    pending("testSupervisorWithParentCancelException")
+    -- adapted: cancel a nested supervisor scope and observe its owning job.
+    it(
+        "testSupervisorWithParentCancelNormally",
+        runtest(function ()
+            async.scope(function (parent)
+                local child = parent:launch(function ()
+                    async.supervisor_scope(function (supervisor)
+                        supervisor:cancel()
+                        async.ensure_active()
+                    end)
+                    error("cancelled supervisor returned")
+                end)
+                async.join(child)
+                assert.is_true(child:is_cancelled())
+                assert.is_true(parent:is_active())
+            end)
+        end)
+    )
+
+    -- adapted: the supervisor body raises the failure that its owning job
+    -- forwards to the parent. The parent cancels its remaining child.
+    it(
+        "testSupervisorWithParentCancelException",
+        runtest(function ()
+            local failure = luastd_test.TestException1()
+            local started = async.channel(1)
+            local sibling_cleaned = false
+            local err = luastd_test.expect_error(async.try_scope(function (parent)
+                    parent:launch(function ()
+                        async.finally(function ()
+                            started:send(true)
+                            async.await_cancellation()
+                        end, function () sibling_cleaned = true end)
+                    end)
+                    parent:launch(function ()
+                        started:receive()
+                        async.supervisor_scope(function () error(failure, 0) end)
+                    end)
+                end))
+            assert.is_true(rawequal(failure, err))
+            assert.is_true(sibling_cleaned)
+        end)
+    )
 
     -- adapted: luastd delivers cancellation at the next suspension and does
     -- not enter the body's later error path (ADR 0005).
@@ -218,8 +258,30 @@ describe("SupervisorTest", function ()
         end)
     )
 
-    -- defer: no standalone SupervisorJob or CoroutineExceptionHandler.
-    pending("testSupervisorJobCancellationException")
+    -- adapted: the harness rejects any unhandled failure while the supervisor
+    -- scope waits for the cancelled child's cleanup.
+    it(
+        "testSupervisorJobCancellationException",
+        runtest(function (t)
+            async.supervisor_scope(function (supervisor)
+                local entered = async.channel(1)
+                local child = supervisor:launch(function ()
+                    async.finally(function ()
+                        t:expect(1)
+                        entered:send(true)
+                        async.await_cancellation()
+                    end, function () t:expect(3) end)
+                end)
+                entered:receive()
+                t:expect(2)
+                child:cancel()
+                async.join(child)
+                assert.is_true(child:is_cancelled())
+                assert.is_true(supervisor:is_active())
+            end)
+            t:finish(4)
+        end)
+    )
 
     -- adapted: when cancellation interrupts the child, `async.finally` runs
 end)

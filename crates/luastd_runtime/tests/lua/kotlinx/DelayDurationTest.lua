@@ -1,6 +1,8 @@
 local async = require("luastd.async")
-local runtest = require("luastd_test").runtest
+local luastd_test = require("luastd_test")
+local runtest = luastd_test.runtest
 
+---@async
 local function run_and_cancel(ms, t)
     t:expect(1)
     local deferred = async.async(function ()
@@ -12,8 +14,7 @@ local function run_and_cancel(ms, t)
     t:expect(3)
     assert.is_true(deferred:is_active())
     deferred:cancel()
-    local ok, err = async.try_await(deferred)
-    assert.is_false(ok)
+    local err = luastd_test.expect_error(async.try_await(deferred))
     assert.is_equal("JobCancelled", err.kind)
     t:finish(4)
 end

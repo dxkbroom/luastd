@@ -1,5 +1,5 @@
 {
-  "$schema": "https://raw.githubusercontent.com/EmmyLuaLs/emmylua-analyzer-rust/refs/heads/main/crates/emmylua_code_analysis/resources/schema.json",
+  "$schema": "https://raw.githubusercontent.com/dxkbroom/emmylua-analyzer-rust/refs/heads/main-kbroom/crates/emmylua_code_analysis/resources/schema.json",
   "workspace": {
     "workspaceRoots": [
       "./spec",
@@ -10,14 +10,30 @@
       "./crates/luastd_runtime/definitions/"
     ],
     "ignoreDir": [
-      ".lux"
-    ]
+      ".lux",
+      ".nvim",
+      "target",
+      "examples/tinyvi"
+    ],
+    "ignoreGlobs": [
+      ".lazy.lua",
+      "crates/luastd_runtime/src/flow.lua"
+    ],
+    "environments": {
+      "providers": {
+        "busted": { "source": "builtin:busted", "version": "2.3.0" }
+      },
+      "folders": {
+        "spec/": { "provider": "busted", "type": "BustedEnv" },
+        "crates/luastd_runtime/tests/lua/": { "provider": "busted", "type": "BustedEnv" }
+      }
+    }
   },
   "hint": {
     "paramHint": true,
     "localHint": true
   },
-  "test": {
-    "framework": "busted"
+  "diagnostics": {
+    "globals": ["unpack"]
   }
 }

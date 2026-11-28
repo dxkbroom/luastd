@@ -8,6 +8,8 @@ local runtest = require("luastd_test").runtest
 describe("BufferConflationTest", function ()
     local n = 100
 
+    ---@async
+    ---@param op fun(source: luastd.flow.Flow<integer>): luastd.flow.Flow<integer>
     local function check_conflate(t, capacity, overflow, op)
         local expected = { 0 }
         if overflow == "DROP_OLDEST" then

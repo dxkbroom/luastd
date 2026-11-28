@@ -79,8 +79,7 @@ describe("JobExtensionsTest", function ()
     it(
         "testJobExtension",
         runtest(function ()
-            local current_job = async.current():coroutine_context():job()
-            assert.is_true(current_job ~= nil)
+            local current_job = assert(async.current():coroutine_context():job())
             assert.is_true(current_job:is_active())
             local context = async.context(current_job)
             assert.is_true(rawequal(context:job(), current_job))

@@ -4,12 +4,6 @@ local async = require("luastd.async")
 local luastd_test = require("luastd_test")
 local runtest = luastd_test.runtest
 
-local function error_of(fn)
-    local ok, err = pcall(fn)
-    assert.is_false(ok)
-    return err
-end
-
 -- kotlin: kotlinx-coroutines-core/common/test/sync/MutexTest.kt@1.11.0
 describe("MutexTest", function ()
     it(
@@ -71,7 +65,7 @@ describe("MutexTest", function ()
         runtest(function (t)
             local mutex = async.mutex()
             assert.is_false(mutex:is_locked())
-            local ok, err = pcall(function ()
+            local ok = pcall(function ()
                 mutex:with_lock(function ()
                     t:expect(1)
                     assert.is_true(mutex:is_locked())
@@ -166,7 +160,7 @@ describe("MutexTest", function ()
         local owner = {}
         local mutex = async.mutex()
         assert.is_true(mutex:try_lock(owner))
-        local ok, err = pcall(function () mutex:unlock({}) end)
+        local ok = pcall(function () mutex:unlock({}) end)
         assert.is_false(ok)
         mutex:unlock(nil)
         assert.is_false(mutex:holds_lock(owner))
@@ -187,7 +181,7 @@ describe("MutexTest", function ()
             end)
             async.yield()
             t:expect(3)
-            local ok, err = pcall(function () mutex:unlock(owner2) end)
+            local ok = pcall(function () mutex:unlock(owner2) end)
             assert.is_false(ok)
             mutex:unlock()
             assert.is_false(mutex:holds_lock(owner))

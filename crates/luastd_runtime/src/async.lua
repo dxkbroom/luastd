@@ -66,6 +66,7 @@ end
 local async = {}
 -- Internal constructor shared with other runtime Lua modules.
 async._new_error = new_error
+async._cancellation_probe = core.cancellation_probe
 
 -- Jobs own lifetime; scopes expose a context and launch child jobs.
 local Job = {}
@@ -168,9 +169,9 @@ local function run_scope(kind, body, ms, coroutine_name, parent, timeout_owner)
         if name then
             message = ('Coroutine "%s" %s'):format(name, message:sub(1, 1):lower() .. message:sub(2))
         end
-        local err = new_error("Timeout", message)
-        if timeout_owner then timeout_error_owners[err] = timeout_owner end
-        error(err, 0)
+        local timeout_error = new_error("Timeout", message)
+        if timeout_owner then timeout_error_owners[timeout_error] = timeout_owner end
+        error(timeout_error, 0)
     end
     raise_cancelled()
 end
@@ -290,8 +291,8 @@ local function wait(job)
 end
 
 -- `true, values...` or `false, err` for a finished job.
-local function outcome(job)
-    local status, value = core.result(job._handle)
+local function outcome(handle)
+    local status, value = core.result(handle)
     if status == "ok" then return true, unpack(value, 2, value.n) end
     if status == "failed" then return false, value end
     return false, new_error("JobCancelled", "the awaited job was cancelled")
@@ -320,23 +321,87 @@ end
 function async.await(deferred)
     check_job(deferred, "await")
     wait(deferred)
-    return raise_outcome(outcome(deferred))
+    return raise_outcome(outcome(deferred._handle))
 end
 
 function async.try_await(deferred)
     check_job(deferred, "try_await")
     wait(deferred)
-    return outcome(deferred)
+    return outcome(deferred._handle)
 end
 
-function async.await_all(...)
-    local deferreds, values = pack(...), {}
-    for i = 1, deferreds.n do
-        check_job(deferreds[i], "await_all")
-        wait(deferreds[i])
-        values[i] = (raise_outcome(outcome(deferreds[i])))
+local function run_select(unbiased, ...)
+    local clauses = { ... }
+    for i = 1, select("#", ...) do
+        if type(clauses[i]) ~= "userdata" then
+            error(new_error("InvalidArgument", "select expects SelectClause values"), 3)
+        end
     end
-    return unpack(values, 1, deferreds.n)
+    local result = pack(core.select(clauses, unbiased))
+    local handler = result[1]
+    if handler == nil then raise_cancelled() end
+    ---@cast handler function
+    return handler(unpack(result, 2, result.n))
+end
+
+function async.select(...)
+    return run_select(false, ...)
+end
+
+function async.select_unbiased(...)
+    return run_select(true, ...)
+end
+
+function async.on_timeout(ms, handler)
+    if type(ms) ~= "number" or ms ~= ms then
+        error(new_error("InvalidArgument", "on_timeout expects milliseconds"), 2)
+    end
+    check_fn(handler, 2, "on_timeout")
+    return core.timeout_clause(ms, handler)
+end
+
+function async.on_join(job, handler)
+    check_job(job, "on_join")
+    check_fn(handler, 2, "on_join")
+    return core.job_clause(job._handle, handler)
+end
+
+function async.on_await(deferred, handler)
+    check_job(deferred, "on_await")
+    check_fn(handler, 2, "on_await")
+    local handle = deferred._handle
+    return core.job_clause(handle, function ()
+        return handler(raise_outcome(outcome(handle)))
+    end)
+end
+
+function async.await_all(deferreds)
+    local function expected_array()
+        error(new_error("InvalidArgument", "bad argument #1 to 'await_all' (dense array of deferreds expected)"), 3)
+    end
+    if type(deferreds) ~= "table" then expected_array() end
+
+    local handles = {}
+    ---@type number, number
+    local count, last = 0, 0
+    for index, deferred in next, deferreds do
+        if type(index) ~= "number" or index < 1 or index ~= math.floor(index) then expected_array() end
+        check_job(deferred, "await_all")
+        ---@cast deferred -nil
+        handles[index] = deferred._handle
+        count = count + 1
+        last = math.max(last, index)
+    end
+    if last ~= count then expected_array() end
+
+    local ok, failed = core.wait_all(handles)
+    if not ok then raise_cancelled() end
+    if failed then return raise_outcome(outcome(handles[failed])) end
+    local values = {}
+    for i = 1, count do
+        values[i] = (raise_outcome(outcome(handles[i])))
+    end
+    return unpack(values, 1, count)
 end
 
 function async.launch(context_or_body, body)
@@ -363,7 +428,7 @@ end
 
 function async.completable_deferred()
     local channel = async.channel(1)
-    local job = async.async(function (scope)
+    local job = async.async(function ()
         return async.finally(function ()
             local record = channel:receive()
             if record.cancelled then raise_cancelled() end
@@ -477,6 +542,26 @@ end
 function async.current_context()
     local job = wrap_job(core.current())
     return make_context(job, core.coroutine_name(job._handle))
+end
+
+function async._flow_context_name(context)
+    local elements = coroutine_contexts[context]
+    if not elements then
+        error(new_error("InvalidArgument", "flow_on requires a CoroutineContext"), 3)
+    end
+    if elements.job then
+        error(new_error("InvalidArgument", "flow_on context cannot contain a Job"), 3)
+    end
+    return elements.name
+end
+
+function async._with_coroutine_name(name, body, ...)
+    if not core.active() then raise_cancelled() end
+    core.push_coroutine_name(name)
+    local result = pack(raw_pcall(body, ...))
+    core.pop_coroutine_name()
+    if not result[1] then error(result[2], 0) end
+    return unpack(result, 2, result.n)
 end
 
 function async.delay(ms)
@@ -615,12 +700,60 @@ function Channel:receive()
     error(new_error("ChannelClosed", "receive on a closed, empty channel"), 2)
 end
 
-function Channel:close(cause)
-    core.close(self._channel, cause)
+function Channel:receive_catching()
+    local status, value, reason = core.receive(self._channel)
+    if status == "value" then return true, value end
+    if status == "cancelled" then raise_cancelled() end
+    if reason ~= nil then return false, nil, reason end
+    return false, nil, new_error("ChannelClosed", "receive on a closed, empty channel")
 end
 
-function Channel:cancel()
-    core.cancel_channel(self._channel)
+function Channel:on_send(value, handler)
+    if value == nil then
+        error(new_error("InvalidArgument", "bad argument #1 to 'on_send' (cannot send nil)"), 2)
+    end
+    check_fn(handler, 2, "on_send")
+    return core.send_clause(self._channel, value, function (ok, cancelled, reason)
+        if ok then return handler(self) end
+        if cancelled then
+            core.cancel_current()
+            raise_cancelled()
+        end
+        if reason ~= nil then error(reason, 0) end
+        error(new_error("ChannelClosed", "send on a closed channel"), 0)
+    end)
+end
+
+function Channel:on_receive(handler)
+    check_fn(handler, 1, "on_receive")
+    return core.receive_clause(self._channel, function (ok, value, reason)
+        if ok then return handler(value) end
+        if reason ~= nil then error(reason, 0) end
+        error(new_error("ChannelClosed", "receive on a closed, empty channel"), 0)
+    end)
+end
+
+function Channel:on_receive_catching(handler)
+    check_fn(handler, 1, "on_receive_catching")
+    return core.receive_clause(self._channel, function (ok, value, reason)
+        if ok then return handler(true, value) end
+        if reason == nil then reason = new_error("ChannelClosed", "receive on a closed, empty channel") end
+        return handler(false, nil, reason)
+    end)
+end
+
+function Channel:close(cause)
+    return core.close(self._channel, cause)
+end
+
+function Channel:on_close(handler)
+    check_fn(handler, 1, "on_close")
+    core.on_close(self._channel, handler)
+end
+
+function Channel:cancel(cause)
+    if cause == nil then cause = CANCELLED end
+    core.cancel_channel(self._channel, cause)
     if self._producer then core.cancel(self._producer) end
 end
 
@@ -658,7 +791,7 @@ function Channel:iter()
         local status, value, reason = core.receive(channel)
         if status == "value" then return value end
         if status == "cancelled" then raise_cancelled() end
-        if reason ~= nil then error(reason, 0) end
+        if reason ~= nil and not rawequal(reason, CANCELLED) then error(reason, 0) end
         return nil
     end
 end

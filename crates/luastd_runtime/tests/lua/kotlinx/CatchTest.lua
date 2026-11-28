@@ -2,68 +2,80 @@
 local flow = require("luastd.flow")
 local async = require("luastd.async")
 local luastd_test = require("luastd_test")
-local runtest = require("luastd_test").runtest
+local runtest = luastd_test.runtest
 
 -- kotlin: kotlinx-coroutines-core/common/test/flow/operators/CatchTest.kt@1.11.0
 describe("CatchTest", function ()
-    it("testCatchEmit", function ()
-        local r = flow.from({ 1, 2 }):map(function (x)
-            if x == 2 then error("boom") end
-            return x
-        end):catch(function (emit, err)
-            emit(0)
-        end):to_list()
-        assert.is_equal(2, #r)
-        assert.is_equal(1, r[1])
-        assert.is_equal(0, r[2])
-    end)
-
-    it("testCatchEmitExceptionFromDownstream", function ()
-        local executed = 0
-        local failure = luastd_test.TestException()
-        local upstream = flow.of_one(1):catch(function (emit)
-            emit(42)
-        end):map(function ()
-            executed = executed + 1
-            error(failure, 0)
+    it(
+        "testCatchEmit",
+        runtest(function ()
+            local r = flow.from({ 1, 2 }):map(function (x)
+                if x == 2 then error("boom") end
+                return x
+            end):catch(function (emit, _err)
+                emit(0)
+            end):to_list()
+            assert.is_equal(2, #r)
+            assert.is_equal(1, r[1])
+            assert.is_equal(0, r[2])
         end)
-        local ok, err = pcall(function () upstream:to_list() end)
-        assert.is_false(ok)
-        assert.is_true(rawequal(failure, err))
-        assert.is_equal(1, executed)
-    end)
-    it("testCatchEmitAll", function ()
-        local r = flow.new(function (emit)
-            emit(1)
-            error("boom")
-        end):catch(function (emit, err)
-            emit(2)
-            emit(3)
-        end):to_list()
-        assert.is_equal(3, #r)
-        assert.is_equal(1, r[1])
-        assert.is_equal(2, r[2])
-        assert.is_equal(3, r[3])
-    end)
+    )
+
+    it(
+        "testCatchEmitExceptionFromDownstream",
+        runtest(function ()
+            local executed = 0
+            local failure = luastd_test.TestException()
+            local upstream = flow.of_one(1):catch(function (emit)
+                emit(42)
+            end):map(function ()
+                executed = executed + 1
+                error(failure, 0)
+            end)
+            local ok, err = pcall(function () upstream:to_list() end)
+            assert.is_false(ok)
+            assert.is_true(rawequal(failure, err))
+            assert.is_equal(1, executed)
+        end)
+    )
+    it(
+        "testCatchEmitAll",
+        runtest(function ()
+            local r = flow.new(function (emit)
+                emit(1)
+                error("boom")
+            end):catch(function (emit, _err)
+                emit(2)
+                emit(3)
+            end):to_list()
+            assert.is_equal(3, #r)
+            assert.is_equal(1, r[1])
+            assert.is_equal(2, r[2])
+            assert.is_equal(3, r[3])
+        end)
+    )
 
     -- adapted: there is no emit_all helper; the upstream completes normally,
     -- so the catch handler does not run and the downstream failure is checked.
-    it("testCatchEmitAllExceptionFromDownstream", function ()
-        local executed = 0
-        local failure = luastd_test.TestException()
-        local upstream = flow.of_one(1):catch(function (emit)
-            emit(1)
-            emit(2)
-            emit(3)
-        end):map(function ()
-            executed = executed + 1
-            error(failure, 0)
+    it(
+        "testCatchEmitAllExceptionFromDownstream",
+        runtest(function ()
+            local executed = 0
+            local failure = luastd_test.TestException()
+            local upstream = flow.of_one(1):catch(function (emit)
+                emit(1)
+                emit(2)
+                emit(3)
+            end):map(function ()
+                executed = executed + 1
+                error(failure, 0)
+            end)
+            local ok, err = pcall(function () upstream:to_list() end)
+            assert.is_false(ok)
+            assert.is_true(rawequal(failure, err))
+            assert.is_equal(1, executed)
         end)
-        local ok, err = pcall(function () upstream:to_list() end)
-        assert.is_false(ok)
-        assert.is_true(rawequal(failure, err))
-        assert.is_equal(1, executed)
-    end)
+    )
 
     it(
         "testWithTimeoutCatch",
@@ -110,11 +122,11 @@ describe("CatchTest", function ()
                 assert.is_equal("A", async.current_context():coroutine_name())
                 emit("OK")
                 error(failure, 0)
-            end):catch(function (emit, err)
+            end):catch(function (_emit, err)
                 assert.is_true(rawequal(failure, err))
                 assert.is_equal("A", async.current_context():coroutine_name())
                 error(err, 0)
-            end):flow_on(context_a):catch(function (emit, err)
+            end):flow_on(context_a):catch(function (_emit, err)
                 assert.is_true(rawequal(failure, err))
                 assert.is_equal("B", async.current_context():coroutine_name())
                 error(err, 0)

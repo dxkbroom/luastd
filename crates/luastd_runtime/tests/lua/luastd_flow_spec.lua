@@ -1,11 +1,49 @@
 -- Cold flows.
 ---@diagnostic disable: await-in-sync
 
-local flow = require("luastd.flow")
 local async = require("luastd.async")
+local flow = require("luastd.flow")
+local luastd_test = require("luastd_test")
 
 describe("luastd.flow", function ()
     describe("builders and terminals", function ()
+        it(
+            "a blocked shared emission can finish in a cancelled job's cleanup",
+            luastd_test.runtest(function ()
+                local shared = flow.mutable_shared_flow(1)
+                local subscribed, release = async.channel(1), async.channel(1)
+                local received = async.channel(2)
+                local collector = async.launch(function ()
+                    shared:on_subscription(function ()
+                        subscribed:try_send(true)
+                        release:receive()
+                    end):collect(function (value) received:try_send(value) end)
+                end)
+                subscribed:receive()
+                assert.is_true(shared:try_emit(1))
+                local started, cleaning = async.channel(1), async.channel(1)
+                local emitter = async.launch(function ()
+                    async.finally(function ()
+                        started:try_send(true)
+                        async.await_cancellation()
+                    end,
+                        function ()
+                            cleaning:try_send(true)
+                            shared:emit(2)
+                        end)
+                end)
+                started:receive()
+                emitter:cancel()
+                cleaning:receive()
+                release:send(true)
+                async.join(emitter)
+                assert.is_equal(1, received:receive())
+                assert.is_equal(2, received:receive())
+                collector:cancel()
+                async.join(collector)
+            end)
+        )
+
         it("flow.from + to_list", function ()
             local r = flow.from({ 1, 2, 3 }):to_list()
             assert.is_equal(3, #r)
@@ -22,6 +60,103 @@ describe("luastd.flow", function ()
             end):collect(function (v) table.insert(acc, v) end)
             assert.is_equal(3, #acc)
             assert.is_equal(2, acc[2])
+        end)
+
+        it(
+            "state_in resets to its initial value after replay expires",
+            luastd_test.runtest(function ()
+                local scenario = async.launch(function (owner)
+                    local stopped = async.channel(1)
+                    local upstream = flow.new(function (emit)
+                        async.finally(function ()
+                            emit("update")
+                            async.await_cancellation()
+                        end, function () stopped:try_send(true) end)
+                    end)
+                    local state = upstream:state_in(owner, "initial", flow.sharing_started.while_subscribed(0, 10))
+                    assert.is_equal("update", state:first(function (value) return value == "update" end))
+                    assert.is_true(stopped:receive())
+                    while state.value ~= "initial" do
+                        async.delay(1)
+                    end
+                    assert.same({ "initial" }, state.replay_cache)
+                    owner:cancel()
+                end)
+                async.join(scenario)
+            end)
+        )
+
+        it("from_callback registers per collection and unregisters after first", function ()
+            local registrations, cleanups = 0, 0
+            local source = flow.from_callback(function (push)
+                registrations = registrations + 1
+                assert.is_true((push(registrations)))
+                return function ()
+                    cleanups = cleanups + 1
+                    local ok, err = push(-1)
+                    assert.is_false(ok)
+                    assert.is_equal("ChannelClosed", err and err.kind)
+                end
+            end)
+            assert.is_equal(0, registrations)
+            assert.is_equal(1, source:first())
+            assert.is_equal(1, cleanups)
+            assert.is_equal(2, source:first())
+            assert.is_equal(2, cleanups)
+        end)
+
+        it("from_callback unregisters when an idle collector is cancelled", function ()
+            local registered = async.channel(1)
+            local cleanups = 0
+            local source = flow.from_callback(function ()
+                registered:try_send(true)
+                return function () cleanups = cleanups + 1 end
+            end)
+            local collector = async.launch(function () source:collect(function () end) end)
+            registered:receive()
+            collector:cancel()
+            async.join(collector)
+            assert.is_equal(1, cleanups)
+        end)
+
+        it("from_callback unregisters after a downstream failure", function ()
+            local cleanups = 0
+            local failure = luastd_test.TestException()
+            local source = flow.from_callback(function (push)
+                assert.is_true((push(1)))
+                return function () cleanups = cleanups + 1 end
+            end)
+            local ok, err = pcall(function ()
+                source:collect(function () error(failure, 0) end)
+            end)
+            assert.is_false(ok)
+            assert.is_true(rawequal(failure, err))
+            assert.is_equal(1, cleanups)
+        end)
+
+        it("from_callback reports a full buffer and drains accepted values before a close error", function ()
+            local count = 0
+            local failure = luastd_test.TestException()
+            local source = flow.from_callback(function (push, close)
+                for i = 1, 63 do
+                    assert.is_true((push(i)))
+                end
+                assert.is_true((push(nil)))
+                local ok, err = push(65)
+                assert.is_false(ok)
+                assert.is_equal("ChannelFull", err and err.kind)
+                assert.is_true(close(failure))
+                return function () end
+            end)
+            local ok, err = pcall(function ()
+                source:collect(function (value)
+                    count = count + 1
+                    if count == 64 then assert.is_nil(value) end
+                end)
+            end)
+            assert.is_false(ok)
+            assert.is_true(rawequal(failure, err))
+            assert.is_equal(64, count)
         end)
 
         it("first", function ()
@@ -126,6 +261,43 @@ describe("luastd.flow", function ()
             assert.is_equal(33, r[3])
         end)
 
+        it("zip stops both sources when first has a pair", function ()
+            local cleaned = 0
+            local source = flow.new(function (emit)
+                async.finally(function ()
+                    emit(1)
+                    async.await_cancellation()
+                end, function () cleaned = cleaned + 1 end)
+            end)
+            local first = source:zip(source, function (a, b) return a + b end):first()
+            assert.is_equal(2, first)
+            assert.is_equal(2, cleaned)
+        end)
+
+        it(
+            "merge propagates a source failure and cancels its sibling",
+            luastd_test.runtest(function ()
+                local started = async.channel(1)
+                local cleaned = false
+                local waiting = flow.new(function ()
+                    async.finally(function ()
+                        started:send(true)
+                        async.await_cancellation()
+                    end, function () cleaned = true end)
+                end)
+                local failure = luastd_test.TestException()
+                local failing = flow.new(function ()
+                    started:receive()
+                    error(failure, 0)
+                end)
+                local err = luastd_test.expect_error(async.try_scope(function ()
+                        flow.merge({ waiting, failing }):collect(function () end)
+                    end))
+                assert.is_true(rawequal(failure, err))
+                assert.is_true(cleaned)
+            end)
+        )
+
         it("combine", function ()
             local r = flow.from({ 1, 2 }):combine(flow.from({ 10, 20 }), function (a, b) return a + b end):to_list()
             assert.same({ 11, 12, 22 }, r)
@@ -174,7 +346,10 @@ describe("luastd.flow", function ()
             assert.is_equal(0, sf.value)
             sf.value = 5
             assert.is_equal(5, sf.value)
-            sf:update(function (x) return x + 1 end)
+            sf:update(function (x)
+                ---@cast x integer
+                return x + 1
+            end)
             assert.is_equal(6, sf.value)
             assert.is_true(sf:compare_and_set(6, 10))
             assert.is_equal(10, sf.value)

@@ -3,10 +3,11 @@ local async = require("luastd.async")
 local luastd_test = require("luastd_test")
 local runtest = luastd_test.runtest
 
+---@async
+---@param body async fun(scope: luastd.async.Scope, failure: luastd.Error)
 local function expect_scope_failure(body)
     local failure = luastd_test.TestException()
-    local ok, err = async.try_scope(function (scope) body(scope, failure) end)
-    assert.is_false(ok)
+    local err = luastd_test.expect_error(async.try_scope(function (scope) body(scope, failure) end))
     assert.is_equal("TestException", err.kind)
     assert.is_true(async.current():is_active())
 end

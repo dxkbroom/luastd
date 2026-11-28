@@ -3,14 +3,6 @@
 local process = require("luastd.process")
 local path = require("luastd.path")
 
----@param fn fun()
----@return luastd.Error
-local function error_of(fn)
-    local ok, err = pcall(fn)
-    assert.is_false(ok)
-    return err --[[@as luastd.Error]]
-end
-
 describe("luastd.process", function ()
     describe("run", function ()
         it("captures stdout and exit code", function ()

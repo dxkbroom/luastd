@@ -1,10 +1,60 @@
 -- kotlin: kotlinx-coroutines-core/common/test/selects/SelectTimeoutTest.kt@1.11.0
+local async = require("luastd.async")
+local runtest = require("luastd_test").runtest
+
 describe("SelectTimeoutTest", function ()
-    -- defer: async.with_timeout bounds one body; these cases require competing
-    -- select/onTimeout clauses, and the unbiased case also requires
-    -- select_unbiased. A single timeout cannot reproduce their assertions.
-    pending("testBasic")
-    pending("testZeroTimeout")
-    pending("testNegativeTimeout")
-    pending("testUnbiasedNegativeTimeout")
+    it(
+        "testBasic",
+        runtest(function ()
+            local result = async.select(
+                async.on_timeout(1000, function () return "late" end),
+                async.on_timeout(5, function () return "ready" end),
+                async.on_timeout(500, function () return "late" end)
+            )
+            assert.is_equal("ready", result)
+        end)
+    )
+
+    it(
+        "testZeroTimeout",
+        runtest(function ()
+            assert.is_equal(
+                "ready",
+                async.select(
+                    async.on_timeout(1000, function () return "late" end),
+                    async.on_timeout(0, function () return "ready" end)
+                )
+            )
+        end)
+    )
+
+    it(
+        "testNegativeTimeout",
+        runtest(function ()
+            assert.is_equal(
+                "ready",
+                async.select(
+                    async.on_timeout(1000, function () return "late" end),
+                    async.on_timeout(-10, function () return "ready" end)
+                )
+            )
+        end)
+    )
+
+    -- adapted: use a smaller sample to check that both ready timers win.
+    it(
+        "testUnbiasedNegativeTimeout",
+        runtest(function ()
+            local counts = { 0, 0, 0 }
+            local negative = async.on_timeout(-1000, function () return 1 end)
+            local zero = async.on_timeout(0, function () return 2 end)
+            local late = async.on_timeout(1000, function () return 3 end)
+            for _ = 1, 1000 do
+                local selected = async.select_unbiased(negative, zero, late)
+                counts[selected] = counts[selected] + 1
+            end
+            assert.is_equal(0, counts[3])
+            assert.is_true(counts[1] > 250 and counts[2] > 250)
+        end)
+    )
 end)

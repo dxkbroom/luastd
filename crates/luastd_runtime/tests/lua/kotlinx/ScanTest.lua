@@ -9,15 +9,9 @@ describe("ScanTest", function ()
     it(
         "testScan",
         runtest(function ()
-            local has_acc = false
             local acc
             local result = flow.from({ 1, 2, 3, 4, 5 }):transform(function (emit, v)
-                if has_acc then
-                    acc = acc + v
-                else
-                    acc = v
-                    has_acc = true
-                end
+                acc = acc and (acc + v) or v
                 emit(acc)
             end):to_list()
             assert.same({ 1, 3, 6, 10, 15 }, result)
@@ -77,14 +71,13 @@ describe("ScanTest", function ()
         "testErrorCancelsUpstream",
         runtest(function ()
             local seen = {}
-            local ok, err = pcall(function ()
-                flow.from({ 1, 2, 3 }):scan(0, function (acc, value)
-                    seen[#seen + 1] = value
-                    if value == 2 then error(luastd_test.TestException()) end
-                    return acc + value
-                end):to_list()
-            end)
-            assert.is_false(ok)
+            local err = luastd_test.expect_error(pcall(function ()
+                    flow.from({ 1, 2, 3 }):scan(0, function (acc, value)
+                        seen[#seen + 1] = value
+                        if value == 2 then error(luastd_test.TestException()) end
+                        return acc + value
+                    end):to_list()
+                end))
             assert.are.same({ 1, 2 }, seen)
             assert.is_equal("TestException", err.kind)
         end)

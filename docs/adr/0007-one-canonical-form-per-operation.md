@@ -51,7 +51,7 @@ explicitly ("not the same as ...").
 | Launch a child | `scope:launch(fn)`, `async.launch(fn)`, `async.current():launch(fn)` | Differ in parent scope | `scope:launch` with a scope at hand, else `async.launch` |
 | Start a value-producing child | `scope:async(fn)`, `async.async(fn)` | Differ in parent scope | As for launch |
 | Run work and wait | `async.scope(fn)`, `async.await(async.async(fn))`; `async.try_scope(fn)` (ADR 0008) | No | `async.scope`; `try_scope` to recover |
-| Await several | `async.await_all(a, b)`, awaiting each | No: first values only | `await_all` for single values |
+| Await several | `async.await_all({ a, b })`, awaiting each | No: concurrent wait and first values only | `await_all` for single values |
 | Consume a channel | `ch:each(fn)`, `for v in ch:iter()`, `ch:receive()` loop | No: early exit | `ch:each` |
 | Producer channel | `async.produce(body)`, `channel` + `launch` + `close` | No: cancel link | `async.produce` |
 | Debounce | `ch:debounce(ms)`, `async.debounce(ms, fn)` | No: different things | Each in its own domain |
@@ -117,7 +117,7 @@ only for concurrency.
 ### Awaiting several deferreds
 
 ```lua
-local a, b = async.await_all(da, db)   -- first value of each
+local a, b = async.await_all({ da, db })   -- first value of each
 local a1, a2 = async.await(da)         -- every value
 ```
 

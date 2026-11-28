@@ -1,6 +1,7 @@
 -- kotlin: kotlinx-coroutines-core/common/test/flow/operators/SampleTest.kt@1.11.0
 local flow = require("luastd.flow")
-local runtest = require("luastd_test").runtest
+local luastd_test = require("luastd_test")
+local runtest = luastd_test.runtest
 
 describe("SampleTest", function ()
     -- not-applicable: luastd has no Flow:sample operator or virtual-time
@@ -79,8 +80,7 @@ describe("SampleTest", function ()
     it(
         "testFailsWithIllegalArgument",
         runtest(function ()
-            local ok, err = pcall(function () flow.empty():debounce(-1):to_list() end)
-            assert.is_false(ok)
+            local err = luastd_test.expect_error(pcall(function () flow.empty():debounce(-1):to_list() end))
             assert.is_equal("InvalidArgument", err.kind)
         end)
     )

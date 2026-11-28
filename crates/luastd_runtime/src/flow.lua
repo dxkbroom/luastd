@@ -22,15 +22,16 @@ end
 local function replay_cache(shared)
     local cache = {}
     local has_nil = false
-    for i, value in ipairs(shared._replay_buffer) do
-        local decoded = decode_shared(value)
+    for index = shared._replay_start, shared._next - 1 do
+        local i = index - shared._replay_start + 1
+        local decoded = decode_shared(shared._buffer[index])
         if decoded == nil then
             has_nil = true
         else
             cache[i] = decoded
         end
     end
-    if has_nil then cache.n = #shared._replay_buffer end
+    if has_nil then cache.n = shared._next - shared._replay_start end
     return cache
 end
 
@@ -39,21 +40,6 @@ local function shared_index(self, key)
     if key == "replay_cache" then return replay_cache(shared) end
     if key == "subscription_count" then return #shared._subscribers end
     return Flow[key]
-end
-
-local function remember_replay(shared, value)
-    if shared._replay == 0 then return end
-    table.insert(shared._replay_buffer, value)
-    while #shared._replay_buffer > shared._replay do
-        table.remove(shared._replay_buffer, 1)
-    end
-end
-
-local function has_subscriber(shared, wanted)
-    for _, subscriber in ipairs(shared._subscribers) do
-        if rawequal(subscriber, wanted) then return true end
-    end
-    return false
 end
 
 local function invalid_shared_flow_argument(message)
@@ -70,6 +56,7 @@ local BUFFER_OVERFLOW_MODES = {
     DROP_LATEST = "drop_latest"
 }
 
+---@param run async fun(emit: fun(value: any))
 local function new_flow(run)
     return setmetatable({ _run = run }, Flow)
 end
@@ -87,6 +74,49 @@ function flow.new(body)
     return result
 end
 
+function flow.from_callback(register)
+    if type(register) ~= "function" then
+        error(async._new_error("InvalidArgument", "from_callback requires a registration function"), 2)
+    end
+    return flow.new(function (emit)
+        async.ensure_active()
+        local channel = async.channel(64)
+        local active_channel = channel
+        local unsubscribe
+
+        local function push(value)
+            if not active_channel then
+                return false, async._new_error("ChannelClosed", "callback flow collection has ended")
+            end
+            return active_channel:try_send(encode_shared(value))
+        end
+
+        local function close(cause)
+            if not active_channel then return false end
+            return active_channel:close(cause)
+        end
+
+        async.finally(function ()
+            unsubscribe = register(push, close)
+            if type(unsubscribe) ~= "function" then
+                error(
+                    async._new_error("IllegalState", "from_callback registration must return an unsubscribe function"),
+                    0
+                )
+            end
+            for value in channel:iter() do
+                emit(decode_shared(value))
+            end
+        end,
+            function ()
+                -- Late callbacks may outlive the collector. Release the queue
+                -- and make their push/close functions inert before unregistering.
+                active_channel = nil
+                if type(unsubscribe) == "function" then unsubscribe() end
+            end)
+    end)
+end
+
 function flow.from(values)
     return new_flow(function (emit)
         for _, v in ipairs(values) do
@@ -96,7 +126,7 @@ function flow.from(values)
 end
 
 function flow.empty()
-    return new_flow(function (emit) end)
+    return new_flow(function () end)
 end
 
 function flow.of_one(value)
@@ -179,6 +209,27 @@ function Flow:first_or_null(pred)
         error(err, 0)
     end
     return result
+end
+
+function Flow:single_or_null()
+    local result = nil
+    local found = false
+    local ok, err = pcall(function ()
+        self._run(function (v)
+            if not found then
+                result = v
+                found = true
+            else
+                result = nil
+                error(BREAK)
+            end
+        end)
+    end)
+    if not ok and not rawequal(err, BREAK) then
+        error(err, 0)
+    end
+    if found then return result end
+    return nil
 end
 
 function Flow:single(pred)
@@ -372,10 +423,21 @@ function Flow:on_completion(fn)
     end)
 end
 
+local function run_emission_hook(fn, emit)
+    local collector = coroutine.running()
+    fn(function (value)
+        if coroutine.running() ~= collector then
+            error(async._new_error("IllegalState", "Flow hook must emit from its collecting coroutine"), 2)
+        end
+        async.ensure_active()
+        emit(value)
+    end)
+end
+
 function Flow:on_start(fn)
     local up = self
     return new_flow(function (emit)
-        fn(emit)
+        run_emission_hook(fn, emit)
         up._run(emit)
     end)
 end
@@ -388,7 +450,7 @@ function Flow:on_empty(fn)
             emitted = true
             emit(v)
         end)
-        if not emitted then fn() end
+        if not emitted then run_emission_hook(fn, emit) end
     end)
 end
 
@@ -472,6 +534,7 @@ function Flow:debounce(ms)
         async.scope(function (scope)
             local ch = async.channel(0)
             scope:launch(function ()
+                ---@async
                 up._run(function (v) ch:send(v) end)
                 ch:close()
             end)
@@ -493,6 +556,7 @@ function Flow:timeout(ms)
         -- upstream Timeout error from this operator's inactivity timeout.
         local channel = async.produce(function (out)
             local ok, err = pcall(function ()
+                ---@async
                 up._run(function (value)
                     out:send({ kind = "value", value = value })
                 end)
@@ -574,6 +638,7 @@ local function buffered(base, capacity, is_default, overflow)
                 end
             end)
             scope:launch(function ()
+                ---@async
                 base._run(function (v) ch:send(v) end)
                 ch:close()
             end)
@@ -586,22 +651,24 @@ local function buffered(base, capacity, is_default, overflow)
     return result
 end
 
-function Flow:flow_on(ctx)
-    local up = self
-    if up._shared_flow then return up end
-    if up._buffer_base then
-        local base = new_flow(function (emit)
-            async.with_context(ctx, function ()
-                up._buffer_base._run(emit)
-            end)
-        end)
-        return buffered(base, up._buffer_capacity, up._buffer_default, up._buffer_overflow)
-    end
+local function named_upstream(source, name)
     return new_flow(function (emit)
-        async.with_context(ctx, function ()
-            up._run(emit)
+        local collector_name = async.current_context():coroutine_name()
+        async._with_coroutine_name(name, source._run, function (value)
+            async._with_coroutine_name(collector_name, emit, value)
         end)
     end)
+end
+
+function Flow:flow_on(ctx)
+    local up = self
+    local name = async._flow_context_name(ctx)
+    if not name or up._shared_flow then return up end
+    if up._buffer_base then
+        local base = named_upstream(up._buffer_base, name)
+        return buffered(base, up._buffer_capacity, up._buffer_default, up._buffer_overflow)
+    end
+    return named_upstream(up, name)
 end
 
 function Flow:cancellable()
@@ -698,6 +765,44 @@ function Flow:catch(handler)
     end)
 end
 
+-- Run the latest action for each upstream value. Upstream uses a rendezvous
+-- channel so the coordinator can switch actions before accepting the next
+-- value; action emissions go directly downstream so buffer operators retain
+-- control of backpressure.
+---@async
+local function run_latest(up, action, emit)
+    async.scope(function (scope)
+        local values = async.channel(async.RENDEZVOUS)
+        local current
+
+        scope:launch(function ()
+            ---@async
+            up._run(function (value)
+                values:send(encode_shared(value))
+            end)
+            values:close()
+        end)
+
+        for value in values:iter() do
+            if current then
+                current:cancel()
+                async.join(current)
+            end
+            current = scope:launch(function ()
+                action(emit, decode_shared(value))
+            end)
+            -- Give the new action a turn before receiving another upstream
+            -- value. It can finish synchronously, or suspend and be cancelled
+            -- when the next value arrives.
+            async.yield()
+        end
+
+        if current then
+            async.join(current)
+        end
+    end)
+end
+
 -- deferred operators
 function Flow:flat_map_concat(fn)
     local up = self
@@ -712,17 +817,19 @@ end
 function Flow:flat_map_latest(fn)
     local up = self
     return new_flow(function (emit)
-        up._run(function (v)
-            local inner = fn(v)
-            inner._run(emit)
-        end)
+        run_latest(up, function (out, value)
+            local inner = fn(value)
+            inner._run(out)
+        end, emit)
     end)
 end
 
 function Flow:transform_latest(fn)
     local up = self
     return new_flow(function (emit)
-        up._run(function (v) fn(emit, v) end)
+        run_latest(up, function (out, value)
+            fn(out, value)
+        end, emit)
     end)
 end
 
@@ -835,33 +942,74 @@ function Flow:conflate()
     return self:buffer(async.CONFLATED)
 end
 
+---@async
 function Flow:collect_latest(fn)
-    -- synchronous collection: behaves like collect
-    self._run(fn)
+    run_latest(self, function (_, value)
+        fn(value)
+    end)
 end
 
 function Flow:zip(other, transform)
     local up = self
     return new_flow(function (emit)
-        local a_vals, b_vals = {}, {}
-        local a_count, b_count = 0, 0
-        up._run(function (v)
-            a_count = a_count + 1
-            a_vals[a_count] = encode_shared(v)
-        end)
-        other._run(function (v)
-            b_count = b_count + 1
-            b_vals[b_count] = encode_shared(v)
-        end)
-        local n = math.min(a_count, b_count)
-        for i = 1, n do
-            local a, b = decode_shared(a_vals[i]), decode_shared(b_vals[i])
-            if transform then
-                emit(transform(a, b))
-            else
-                emit({ a, b, n = 2 })
+        async.scope(function (scope)
+            -- Two slots let both sources publish a value before pairing.
+            local events = async.channel(2)
+            local consumed = { async.channel(1), async.channel(1) }
+            ---@type { value: any }?, { value: any }?
+            local first, second
+            local stopping = false
+
+            local function collect_source(source, side)
+                return scope:launch(function (source_scope)
+                    async.finally(function ()
+                        ---@async
+                        local function emit_value(value)
+                            events:send({ side = side, value = value })
+                            -- Keep at most one unpaired value per source, and
+                            -- let downstream finish before accepting another.
+                            consumed[side]:receive()
+                        end
+                        source._run(emit_value)
+                    end,
+                        function ()
+                            if not stopping and source_scope:is_cancelled() then
+                                scope:cancel()
+                            end
+                            events:try_send({ side = side, done = true })
+                        end)
+                end)
             end
-        end
+
+            local left = collect_source(up, 1)
+            local right = collect_source(other, 2)
+            while true do
+                local event = events:receive()
+                -- A source can finish only after its last value was paired.
+                if event.done then
+                    stopping = true
+                    local remaining = event.side == 1 and right or left
+                    remaining:cancel()
+                    break
+                end
+                if event.side == 1 then
+                    first = event
+                else
+                    second = event
+                end
+                if first and second then
+                    local a, b = first.value, second.value
+                    if transform then
+                        emit(transform(a, b))
+                    else
+                        emit({ a, b, n = 2 })
+                    end
+                    first, second = nil, nil
+                    consumed[1]:send(true)
+                    consumed[2]:send(true)
+                end
+            end
+        end)
     end)
 end
 
@@ -877,6 +1025,7 @@ function Flow:combine(other, transform)
             local jobs = {}
             local function launch_source(source, index)
                 jobs[index] = scope:launch(function ()
+                    ---@async
                     source._run(function (value)
                         events:send({ index = index, value = value == nil and nil_value or value })
                         async.yield()
@@ -915,15 +1064,23 @@ end
 
 function flow.merge(flows)
     return new_flow(function (emit)
-        async.supervisor_scope(function (scope)
+        async.scope(function (scope)
             local ch = async.channel(16)
             local remaining = #flows
             if remaining == 0 then ch:close() end
             for _, f in ipairs(flows) do
                 scope:launch(function ()
-                    f._run(function (v) ch:send({ kind = "value", value = v }) end)
-                    remaining = remaining - 1
-                    if remaining <= 0 then ch:close() end
+                    async.finally(function ()
+                        ---@async
+                        local function emit_value(value)
+                            ch:send({ kind = "value", value = value })
+                        end
+                        f._run(emit_value)
+                    end,
+                        function ()
+                            remaining = remaining - 1
+                            if remaining == 0 then ch:close() end
+                        end)
                 end)
             end
             for event in ch:iter() do
@@ -945,6 +1102,7 @@ function Flow:flat_map_merge(fn)
             scope:launch(function ()
                 up._run(function (v)
                     local inner = fn(v)
+                    ---@async
                     inner._run(function (iv) ch:send(iv) end)
                 end)
                 ch:close()
@@ -958,42 +1116,146 @@ end
 
 -- ---------- SharedFlow / StateFlow ----------
 
-local function make_shared_flow(sf, subscription_hooks)
-    local overflow = sf._on_overflow:lower()
-    local capacity = sf._replay + sf._extra
-    local shared = new_flow(function (emit)
-        local ch = async.channel(capacity, overflow)
-        local subscriber = { channel = ch, pending = 0, waiting = false }
-        for _, value in ipairs(sf._replay_buffer) do
-            ch:send(value)
-            subscriber.pending = subscriber.pending + 1
+local function oldest_unread(shared)
+    local oldest = shared._next
+    for _, subscriber in ipairs(shared._subscribers) do
+        oldest = math.min(oldest, subscriber.next)
+    end
+    return oldest
+end
+
+local function trim_shared_buffer(shared, oldest)
+    local keep = math.min(oldest, shared._replay_start)
+    for index = shared._head, keep - 1 do
+        shared._buffer[index] = nil
+    end
+    shared._head = keep
+end
+
+local function wake_subscribers(shared)
+    for _, subscriber in ipairs(shared._subscribers) do
+        subscriber.wake:try_send(true)
+    end
+end
+
+-- The buffer holds unread values and the replay window in the same sequence.
+-- Each collector keeps its own cursor, so only the slowest collector can fill it.
+local function admit_buffered(shared, value)
+    local oldest = oldest_unread(shared)
+    if #shared._subscribers > 0 and shared._next - oldest >= shared._capacity then
+        if shared._on_overflow == "SUSPEND" then return false end
+        if shared._on_overflow == "DROP_LATEST" then return true end
+        oldest = oldest + 1
+        for _, subscriber in ipairs(shared._subscribers) do
+            subscriber.next = math.max(oldest, subscriber.next)
         end
+    end
+    shared._buffer[shared._next] = value
+    shared._next = shared._next + 1
+    shared._replay_start = math.max(shared._replay_start, shared._next - shared._replay)
+    if #shared._subscribers == 0 then oldest = shared._next end
+    trim_shared_buffer(shared, oldest)
+    wake_subscribers(shared)
+    return true
+end
+
+local function pump_emitters(shared)
+    while shared._emitters[1] do
+        local entry = shared._emitters[1]
+        if entry.is_cancelled() then
+            table.remove(shared._emitters, 1)
+        else
+            if shared._capacity == 0 then
+                if not entry.readers then
+                    entry.readers = {}
+                    entry.remaining = #shared._subscribers
+                    for _, subscriber in ipairs(shared._subscribers) do
+                        entry.readers[subscriber] = true
+                    end
+                    wake_subscribers(shared)
+                end
+                if entry.remaining > 0 then return end
+            elseif not admit_buffered(shared, entry.value) then
+                return
+            end
+            table.remove(shared._emitters, 1)
+            entry.done:try_send(true)
+        end
+    end
+end
+
+local function finish_rendezvous_read(shared, subscriber)
+    local entry = shared._emitters[1]
+    if not entry or not entry.readers or not entry.readers[subscriber] then return nil end
+    entry.readers[subscriber] = nil
+    entry.remaining = entry.remaining - 1
+    pump_emitters(shared)
+    return entry.value
+end
+
+local function take_shared_value(shared, subscriber)
+    if shared._capacity == 0 then
+        pump_emitters(shared)
+        return finish_rendezvous_read(shared, subscriber)
+    end
+    if subscriber.next == shared._next then return nil end
+    local index = subscriber.next
+    local value = shared._buffer[index]
+    subscriber.next = index + 1
+    if index == shared._head and index < shared._replay_start then
+        trim_shared_buffer(shared, oldest_unread(shared))
+    end
+    pump_emitters(shared)
+    return value
+end
+
+local function publish_subscription_count(shared)
+    if shared._subscription_counts and not shared._sharing_job:is_cancelled() then
+        shared._subscription_counts:try_send(#shared._subscribers)
+    end
+end
+
+local function make_shared_flow(sf, subscription_hooks)
+    local shared = new_flow(function (emit)
+        async.ensure_active()
+        local subscriber = { next = sf._replay_start, wake = async.channel(1) }
         table.insert(sf._subscribers, subscriber)
+        publish_subscription_count(sf)
 
         async.finally(function ()
             local ok, err = pcall(function ()
                 for _, hook in ipairs(subscription_hooks or {}) do
                     hook(emit)
                 end
+                local previous
                 while true do
-                    subscriber.waiting = true
-                    local value = ch:receive()
-                    subscriber.waiting = false
-                    subscriber.pending = math.max(0, subscriber.pending - 1)
-                    emit(decode_shared(value))
+                    async.ensure_active()
+                    local encoded = take_shared_value(sf, subscriber)
+                    if encoded == nil then
+                        subscriber.wake:receive()
+                    elseif not sf._deduplicate or encoded ~= previous then
+                        previous = encoded
+                        emit(decode_shared(encoded))
+                    end
                 end
             end)
             if not ok and not rawequal(err, BREAK) then error(err, 0) end
-        end, function ()
-            subscriber.waiting = false
-            for i, current in ipairs(sf._subscribers) do
-                if current == subscriber then
-                    table.remove(sf._subscribers, i)
-                    break
+        end,
+            function ()
+                for i, current in ipairs(sf._subscribers) do
+                    if current == subscriber then
+                        table.remove(sf._subscribers, i)
+                        break
+                    end
                 end
-            end
-            ch:cancel()
-        end)
+                publish_subscription_count(sf)
+                if sf._capacity == 0 then
+                    finish_rendezvous_read(sf, subscriber)
+                else
+                    trim_shared_buffer(sf, oldest_unread(sf))
+                end
+                pump_emitters(sf)
+            end)
     end)
     shared._shared_flow = true
     shared._shared_state = sf
@@ -1037,89 +1299,51 @@ function flow.mutable_shared_flow(replay, extra, on_overflow)
     local capacity = replay + extra
     local sf = {
         _replay = replay,
-        _extra = extra,
+        _capacity = capacity,
         _on_overflow = on_overflow,
-        _replay_buffer = {},
-        _subscribers = {}
+        _buffer = {},
+        _head = 1,
+        _next = 1,
+        _replay_start = 1,
+        _subscribers = {},
+        _emitters = {}
     }
-    function sf:emit(value)
-        if capacity == 0 and self._on_overflow == "SUSPEND" then
-            local subscribers = {}
-            for i, subscriber in ipairs(self._subscribers) do
-                subscribers[i] = subscriber
-            end
-            if #subscribers == 0 then
-                remember_replay(self, encode_shared(value))
-                return
-            end
-
-            local encoded = encode_shared(value)
-            for _, subscriber in ipairs(subscribers) do
-                while has_subscriber(self, subscriber) do
-                    if subscriber.waiting then
-                        subscriber.pending = subscriber.pending + 1
-                        if subscriber.channel:try_send(encoded) then break end
-                        subscriber.pending = subscriber.pending - 1
-                    end
-                    async.yield()
-                end
-            end
-            while true do
-                local pending = false
-                for _, subscriber in ipairs(subscribers) do
-                    pending = pending or (has_subscriber(self, subscriber) and subscriber.pending > 0)
-                end
-                if not pending then break end
-                async.yield()
-            end
-            remember_replay(self, encoded)
-            return
-        end
-        while true do
-            if self:try_emit(value) then
-                return
-            end
-            async.yield()
-        end
-    end
     function sf:try_emit(value)
-        local subscribers = self._subscribers
-        local count = #subscribers
-        local encoded = encode_shared(value)
-        if count == 0 then
-            remember_replay(self, encoded)
-            return true
+        if self._emitters[1] then
+            pump_emitters(self)
+            if self._emitters[1] then return false end
         end
-        -- A rendezvous emission cannot be represented by the non-suspending
-        -- try_emit operation, even if collectors are currently waiting.
-        if capacity == 0 and self._on_overflow == "SUSPEND" then return false end
-
-        local overflowed = false
-        for _, subscriber in ipairs(subscribers) do
-            local full
-            if capacity == 0 then
-                full = not subscriber.waiting
-            else
-                full = subscriber.pending >= capacity
-            end
-            if full then
-                overflowed = true
-                if self._on_overflow == "SUSPEND" then return false end
-                if self._on_overflow == "DROP_LATEST" then return true end
-            end
-        end
-
-        for _, subscriber in ipairs(subscribers) do
-            subscriber.channel:try_send(encoded)
-            if not (overflowed and self._on_overflow == "DROP_OLDEST") then
-                subscriber.pending = subscriber.pending + 1
-            end
-        end
-        remember_replay(self, encoded)
-        return true
+        return admit_buffered(self, encode_shared(value))
     end
+
+    ---@async
+    function sf:emit(value)
+        async.ensure_active()
+        if self:try_emit(value) then return end
+        local entry = {
+            value = encode_shared(value),
+            is_cancelled = async._cancellation_probe(),
+            done = async.channel(1)
+        }
+        table.insert(self._emitters, entry)
+        async.finally(function ()
+            pump_emitters(self)
+            entry.done:receive()
+        end,
+            function ()
+                for i, queued in ipairs(self._emitters) do
+                    if queued == entry then
+                        table.remove(self._emitters, i)
+                        pump_emitters(self)
+                        break
+                    end
+                end
+            end)
+    end
+
     function sf:reset_replay_cache()
-        self._replay_buffer = {}
+        self._replay_start = self._next
+        trim_shared_buffer(self, oldest_unread(self))
     end
     local f = make_shared_flow(sf)
     sf._flow = f
@@ -1130,28 +1354,93 @@ function flow.mutable_shared_flow(replay, extra, on_overflow)
     return sf
 end
 
--- Eager sharing only: SharingStarted strategies are deliberately not modeled here.
-function Flow:share_in(scope, replay)
+local SharingStarted = {}
+
+local function start_sharing(scope, source, shared, policy, emit, reset)
+    if policy == nil then policy = flow.sharing_started.eagerly() end
+    if getmetatable(policy) ~= SharingStarted then
+        invalid_shared_flow_argument("started must be a built-in SharingStarted policy")
+    end
+
+    ---@async
+    local function collect()
+        source._run(emit)
+    end
+    if policy.kind == "eagerly" then
+        scope:launch(collect)
+        return
+    end
+
+    local counts = async.channel(async.UNLIMITED)
+    shared._subscription_counts = counts
+    counts:try_send(0)
+    local subscription_count = new_flow(function (publish)
+        for count in counts:iter() do
+            publish(count)
+        end
+    end)
+    subscription_count.value = 0
+    local function stop_observing()
+        shared._subscription_counts = nil
+        shared._sharing_job = nil
+    end
+
+    shared._sharing_job = scope:launch(function (owner)
+        async.finally(function ()
+            local commands = policy:command(subscription_count)
+            if policy.kind == "lazily" then
+                commands:first()
+                stop_observing()
+                collect()
+                return
+            end
+
+            local upstream
+            commands:collect(function (command)
+                if command == "START" then
+                    if not upstream then upstream = owner:launch(collect) end
+                else
+                    if upstream then
+                        upstream:cancel()
+                        async.join(upstream)
+                        upstream = nil
+                    end
+                    if command == "STOP_AND_RESET_REPLAY_CACHE" then reset() end
+                end
+            end)
+        end, stop_observing)
+    end)
+end
+
+---@async
+---@param scope luastd.async.Scope
+function Flow:share_in(scope, options)
     if type(scope) ~= "table" or type(scope.launch) ~= "function" or type(scope.coroutine_context) ~= "function" then
         error(async._new_error("InvalidArgument", "share_in requires an async Scope"), 2)
     end
     async.with_context(scope:coroutine_context(), function () async.ensure_active() end)
-    replay = replay or 0
+    if options == nil then
+        options = {}
+    end
+    if type(options) ~= "table" then invalid_shared_flow_argument("share_in options must be a table") end
+    local replay = options.replay
+    if replay == nil then replay = 0 end
     if type(replay) ~= "number" or replay ~= replay or replay < 0 or replay == math.huge or replay ~= math.floor(replay) then
         invalid_shared_flow_argument("replay must be a non-negative integer")
     end
     local extra = math.max(64 - replay, 0)
     local shared = flow.mutable_shared_flow(replay, extra, "SUSPEND")
-    scope:launch(function ()
-        self._run(function (value) shared:emit(value) end)
-    end)
+    start_sharing(
+        scope, self, shared, options.started, function (value) shared:emit(value) end,
+        function () shared:reset_replay_cache() end
+    )
     return shared:as_shared_flow()
 end
 
 function flow.mutable_state_flow(initial)
     local sf = flow.mutable_shared_flow(1, 0, "DROP_OLDEST")
-    -- seed replay buffer
-    sf._replay_buffer = { encode_shared(initial) }
+    sf._deduplicate = true
+    sf:try_emit(initial)
     local state = { _sf = sf, _value = initial, value = initial, _state_flow = true }
     function state:get_value()
         return self.value
@@ -1160,11 +1449,7 @@ function flow.mutable_state_flow(initial)
         if self.value == v then return end
         self.value = v
         self._value = v
-        sf._replay_buffer = { encode_shared(v) }
-        for _, subscriber in ipairs(sf._subscribers) do
-            subscriber.channel:try_send(encode_shared(v))
-            subscriber.pending = math.min(1, subscriber.pending + 1)
-        end
+        sf:try_emit(v)
     end
     function state:update(fn)
         self:set_value(fn(self:get_value()))
@@ -1202,6 +1487,8 @@ local function readonly_state_flow(state)
     })
 end
 
+---@async
+---@param scope luastd.async.Scope
 function Flow:state_in(scope, ...)
     if type(scope) ~= "table" or type(scope.launch) ~= "function" or type(scope.coroutine_context) ~= "function" then
         error(async._new_error("InvalidArgument", "state_in requires an async Scope"), 2)
@@ -1209,11 +1496,12 @@ function Flow:state_in(scope, ...)
     async.with_context(scope:coroutine_context(), function () async.ensure_active() end)
 
     if select("#", ...) > 0 then
-        local initial = ...
+        local initial, started = ...
         local state = flow.mutable_state_flow(initial)
-        scope:launch(function ()
-            self._run(function (value) state:set_value(value) end)
-        end)
+        start_sharing(
+            scope, self, state._sf, started, function (value) state:set_value(value) end,
+            function () state:set_value(initial) end
+        )
         return readonly_state_flow(state)
     end
 
@@ -1222,6 +1510,7 @@ function Flow:state_in(scope, ...)
     local delivered = false
     local sharing = scope:launch(function ()
         local ok, err = pcall(function ()
+            ---@async
             self._run(function (value)
                 if state then
                     state:set_value(value)
@@ -1251,7 +1540,6 @@ function Flow:state_in(scope, ...)
     return readonly_state_flow(result.state)
 end
 
-local SharingStarted = {}
 SharingStarted.__index = SharingStarted
 SharingStarted.__eq = function (a, b)
     return getmetatable(a) == SharingStarted and getmetatable(b) == SharingStarted and a.kind == b.kind
@@ -1288,8 +1576,9 @@ function SharingStarted:command(subscription_count)
         end
 
         async.scope(function (scope)
-            local events = async.channel(16)
+            local events = async.channel(async.UNLIMITED)
             scope:launch(function ()
+                ---@async
                 subscription_count._run(function (count) events:send({ kind = "count", value = count }) end)
             end)
 
@@ -1307,6 +1596,18 @@ function SharingStarted:command(subscription_count)
                 end)
             end
             local epoch = 0
+            local function stop()
+                stop_timer = nil
+                started = false
+                if policy.replay_expiration_ms == 0 then
+                    emit("STOP_AND_RESET_REPLAY_CACHE")
+                else
+                    emit("STOP")
+                    if policy.replay_expiration_ms ~= math.huge then
+                        reset_timer = schedule(policy.replay_expiration_ms, "reset", epoch)
+                    end
+                end
+            end
 
             for event in events:iter() do
                 if event.kind == "count" then
@@ -1325,25 +1626,15 @@ function SharingStarted:command(subscription_count)
                             end
                         elseif started and not stop_timer then
                             epoch = epoch + 1
-                            local current_epoch = epoch
                             if policy.stop_timeout_ms == 0 then
-                                events:send({ kind = "stop", token = current_epoch })
+                                stop()
                             else
-                                stop_timer = schedule(policy.stop_timeout_ms, "stop", current_epoch)
+                                stop_timer = schedule(policy.stop_timeout_ms, "stop", epoch)
                             end
                         end
                     end
                 elseif event.kind == "stop" and event.token == epoch and started then
-                    stop_timer = nil
-                    started = false
-                    if policy.replay_expiration_ms == 0 then
-                        emit("STOP_AND_RESET_REPLAY_CACHE")
-                    else
-                        emit("STOP")
-                        if policy.replay_expiration_ms ~= math.huge then
-                            reset_timer = schedule(policy.replay_expiration_ms, "reset", epoch)
-                        end
-                    end
+                    stop()
                 elseif event.kind == "reset" and event.token == epoch and not started then
                     reset_timer = nil
                     emit("STOP_AND_RESET_REPLAY_CACHE")

@@ -23,10 +23,9 @@ describe("TimeoutTest", function ()
             end):timeout(40)
 
             t:expect(2)
-            local ok, err = pcall(function ()
-                source:collect(function (value) table.insert(values, value) end)
-            end)
-            assert.is_false(ok)
+            local err = luastd_test.expect_error(pcall(function ()
+                    source:collect(function (value) table.insert(values, value) end)
+                end))
             assert.is_equal("Timeout", err.kind)
             assert.same({ "A", "B", "C" }, values)
             t:finish(5)
@@ -86,13 +85,12 @@ describe("TimeoutTest", function ()
         end)
     )
 
-    -- adapted: Flow has no single_or_null terminal; an empty list asserts that
-    -- an empty upstream completes before its inactivity timeout.
+    -- adapted: luastd uses real delays instead of Kotlin's virtual test time.
     it(
         "testEmpty",
         runtest(function ()
-            local values = flow.empty():timeout(40):to_list()
-            assert.same({}, values)
+            local value = flow.empty():timeout(40):single_or_null()
+            assert.is_nil(value)
         end)
     )
 
@@ -173,8 +171,7 @@ describe("TimeoutTest", function ()
                 t:expect_unreached()
             end):flow_on(context):timeout(30)
 
-            local ok, err = pcall(function () source:to_list() end)
-            assert.is_false(ok)
+            local err = luastd_test.expect_error(pcall(function () source:to_list() end))
             assert.is_equal("Timeout", err.kind)
             t:finish(3)
         end)
@@ -206,8 +203,7 @@ describe("TimeoutTest", function ()
         "testSharedFlowTimeout",
         runtest(function ()
             local shared = flow.mutable_shared_flow():as_shared_flow():timeout(30)
-            local ok, err = pcall(function () shared:to_list() end)
-            assert.is_false(ok)
+            local err = luastd_test.expect_error(pcall(function () shared:to_list() end))
             assert.is_equal("Timeout", err.kind)
         end)
     )
@@ -249,8 +245,7 @@ describe("TimeoutTest", function ()
             for _, ms in ipairs({ 0, -1 }) do
                 local ran = false
                 local source = flow.new(function () ran = true end):timeout(ms)
-                local ok, err = pcall(function () source:to_list() end)
-                assert.is_false(ok)
+                local err = luastd_test.expect_error(pcall(function () source:to_list() end))
                 assert.is_equal("Timeout", err.kind)
                 assert.is_equal("Timed out immediately", err.message)
                 assert.is_false(ran)

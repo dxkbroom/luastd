@@ -1,5 +1,4 @@
 -- kotlin: kotlinx-coroutines-core/common/test/channels/ConflatedChannelTest.kt@1.11.0
----@diagnostic disable: await-in-sync
 
 local async = require("luastd.async")
 local luastd_test = require("luastd_test")
@@ -81,10 +80,45 @@ describe("ConflatedChannelTest", function ()
         end)
     )
 
-    -- defer: receiveCatching must expose cancellation as CancellationException;
-    -- luastd cancellation cannot be caught (ADR 0005).
-    pending("testConsumeAll")
+    -- adapted: luastd cancellation cannot be caught by the receiving coroutine
+    -- (ADR 0005), so observe its deferred result as false, JobCancelled.
+    it(
+        "testConsumeAll",
+        runtest(function ()
+            local channel = async.channel(async.CONFLATED)
+            for i = 1, 10 do
+                channel:send(i)
+            end
+            channel:cancel()
+            assert.is_true(channel:is_closed())
+            -- Cancellation drops the conflated value that was buffered.
+            assert.is_true(channel:is_closed_for_receive())
+            local receiving = async.async(function ()
+                return channel:receive()
+            end)
+            local ok, err = async.try_await(receiving)
+            assert.is_false(ok)
+            assert.is_equal("JobCancelled", err.kind)
+        end)
+    )
 
-    -- defer: Channel.cancel(cause) is not supported.
-    pending("testCancelWithCause")
+    -- adapted: use luastd's shared cancellation error as Kotlin's cancellation
+    -- cause; the callback sees it while try_await reports JobCancelled.
+    it(
+        "testCancelWithCause",
+        runtest(function ()
+            local channel = async.channel(async.CONFLATED)
+            local cause = luastd_test.TestCancellationException("test cancellation")
+            channel:on_close(function (received)
+                assert.is_equal(cause, received)
+            end)
+            local receiving = async.async(function ()
+                return channel:receive()
+            end)
+            channel:cancel(cause)
+            local ok, err = async.try_await(receiving)
+            assert.is_false(ok)
+            assert.is_equal("JobCancelled", err.kind)
+        end)
+    )
 end)

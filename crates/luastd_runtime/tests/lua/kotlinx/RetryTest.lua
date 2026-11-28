@@ -19,7 +19,7 @@ describe("RetryTest", function ()
                 assert.is_equal("TestException", cause.kind)
                 t:expect(2 + attempt)
                 return attempt < 3
-            end):catch(function (emit, cause)
+            end):catch(function (_emit, cause)
                 assert.is_equal("TestException", cause.kind)
                 t:expect(6)
             end)

@@ -85,8 +85,7 @@ describe("ChannelFactoryTest", function ()
     it(
         "testInvalidCapacityNotSupported",
         run_test(function ()
-            local ok, err = pcall(function () async.channel(-3) end)
-            assert.is_false(ok)
+            local err = luastd_test.expect_error(pcall(function () async.channel(-3) end))
             assert.is_equal("InvalidArgument", err.kind)
         end)
     )

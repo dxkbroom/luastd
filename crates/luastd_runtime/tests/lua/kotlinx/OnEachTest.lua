@@ -21,13 +21,11 @@ describe("OnEachTest", function ()
         end)
     )
 
-    -- adapted: no single_or_null terminal exists; an empty result list
-    -- represents Kotlin's null result for an empty flow.
     it(
         "testEmptyFlow",
         runtest(function ()
-            local result = flow.empty():on_each(function () end):to_list()
-            assert.is_equal(0, #result)
+            local result = flow.empty():on_each(function () end):single_or_null()
+            assert.is_nil(result)
         end)
     )
 

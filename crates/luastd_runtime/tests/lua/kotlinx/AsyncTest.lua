@@ -38,7 +38,8 @@ describe("AsyncTest", function ()
         end)
     )
 
-    -- defer: no `CoroutineStart.UNDISPATCHED`; `async` always dispatches.
+    -- not-applicable: Kotlin's CoroutineStart.UNDISPATCHED runs the body
+    -- immediately until first suspension; luastd exposes no async start modes.
     pending("testUndispatched")
 
     it(
@@ -54,7 +55,8 @@ describe("AsyncTest", function ()
         end)
     )
 
-    -- defer: no `NonCancellable`, `CoroutineStart.ATOMIC` or cancellation causes.
+    -- not-applicable: requires NonCancellable, ATOMIC start, and a catchable
+    -- cancellation cause; luastd exposes none of these (ADR 0005).
     pending("testCancellationWithCause")
 
     -- adapted: no standalone `Job()` parent; the deferred lives in a
@@ -132,7 +134,8 @@ describe("AsyncTest", function ()
         end)
     )
 
-    -- defer: no `NonCancellable` or `CoroutineStart.ATOMIC`.
+    -- not-applicable: requires NonCancellable and ATOMIC start so the body
+    -- runs after parent cancellation; luastd exposes neither (ADR 0005).
     pending("testCancellationTransparency")
 
     it(
@@ -204,10 +207,11 @@ describe("AsyncTest", function ()
         end)
     )
 
-    -- defer: no standalone `Job()` parent or `CoroutineStart.ATOMIC`.
+    -- not-applicable: Kotlin's atomic start enters the deferred body after its
+    -- parent was cancelled. luastd skips the body of a job cancelled before entry.
     pending("testOverriddenParent")
 
-    -- defer: no `invokeOnCompletion`/`DisposableHandle` or `getCompleted`.
+    -- not-applicable: exercises Kotlin's internal incomplete-state handling by using a DisposableHandle as the Deferred result, then calls experimental getCompleted accessors; luastd has no equivalent result-state API.
     pending("testIncompleteAsyncState")
 
     -- not-applicable: no dispatchers (`Dispatchers.Unconfined`); one LocalSet runs everything.

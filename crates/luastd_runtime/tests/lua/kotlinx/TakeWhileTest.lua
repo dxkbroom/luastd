@@ -6,8 +6,7 @@ local runtest = luastd_test.runtest
 
 -- kotlin: kotlinx-coroutines-core/common/test/flow/operators/TakeWhileTest.kt@1.11.0
 describe("TakeWhileTest", function ()
-    -- adapted: Flow has no sum or singleOrNull terminals; sum the values and
-    -- represent singleOrNull() == null with an empty result list.
+    -- adapted: Flow has no sum terminal, so sum the values explicitly.
     it(
         "testTakeWhile",
         runtest(function ()
@@ -17,7 +16,7 @@ describe("TakeWhileTest", function ()
             assert.is_equal(3, sum)
             assert.same({ 1 }, source:take_while(function (value) return value < 2 end):to_list())
             assert.same({ 2 }, source:drop(1):take_while(function (value) return value < 3 end):to_list())
-            assert.same({}, source:drop(1):take_while(function (value) return value < 2 end):to_list())
+            assert.is_nil(source:drop(1):take_while(function (value) return value < 2 end):single_or_null())
         end)
     )
 

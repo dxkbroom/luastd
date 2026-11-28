@@ -128,9 +128,9 @@ Bottom to top. Each layer builds, passes `mise run test` and `mise run lint`.
 
 Review checkpoints: after layer 2, after layer 4, after layer 6.
 
+Cold and hot Flow, selection, and the Kotlin coroutine coverage review are
+recorded in [ADR 0009](docs/adr/0009-async-and-flow-kotlin-test-contract.md).
+
 ## Deferred
 
-- Cold `Flow` and operator chains such as `flow:debounce(ms):map(f)`:
-  a large, on-demand track; design with an ADR before starting.
-  [#1](https://github.com/dxkbroom/luastd/issues/1).
 - A lower-level "drive it from your own loop" API next to `Runtime::run`.

@@ -12,6 +12,7 @@ describe("StateFlowTest", function ()
         "testNormalAndNull",
         runtest(function (t)
             local null = {}
+            ---@type luastd.flow.MutableStateFlow<integer | table>
             local state = flow.mutable_state_flow(0)
             local values
             local job = async.launch(function ()
@@ -36,13 +37,17 @@ describe("StateFlowTest", function ()
         "testEqualsConflation",
         runtest(function ()
             local data_mt = { __eq = function (left, right) return left.i == right.i end }
-            local function data(i) return setmetatable({ i = i }, data_mt) end
+            local function data(i)
+                return setmetatable({ i = i }, data_mt)
+            end
             local state = flow.mutable_state_flow(data(0))
             local values
             local job = async.launch(function ()
                 values = state:take(3):map(function (value) return value.i end):to_list()
             end)
-            while state.subscription_count == 0 do async.yield() end
+            while state.subscription_count == 0 do
+                async.yield()
+            end
             async.yield()
             state:set_value(data(1))
             async.yield()
@@ -66,7 +71,10 @@ describe("StateFlowTest", function ()
             end)
             for _ = 1, 10 do
                 async.yield()
-                counter:update(function (value) return value + 1 end)
+                counter:update(function (value)
+                    ---@cast value integer
+                    return value + 1
+                end)
             end
             async.join(collector)
             local sum = 0
@@ -104,7 +112,7 @@ describe("StateFlowTest", function ()
                 end)
                 :on_each(function (value)
                     table.insert(observed, value)
-                    if value == "B" then async.current_context():job():cancel() end
+                    if value == "B" then assert(async.current_context():job()):cancel() end
                 end)
             local job = async.launch(function () source:collect(function () end) end)
             async.join(job)
@@ -190,7 +198,8 @@ describe("StateFlowTest", function ()
         "testResetUnsupported",
         runtest(function (t)
             local state = flow.mutable_state_flow(42)
-            assert.is_nil(state.reset_replay_cache)
+            local method = "reset_replay_cache"
+            assert.is_nil(state[method])
             assert.is_equal(42, state.value)
             t:finish(1)
         end)
@@ -200,9 +209,15 @@ describe("StateFlowTest", function ()
         "testUpdate",
         runtest(function (t)
             local state = flow.mutable_state_flow(0)
-            state:update(function (value) return value + 2 end)
+            state:update(function (value)
+                ---@cast value integer
+                return value + 2
+            end)
             assert.is_equal(2, state.value)
-            state:update(function (value) return value + 3 end)
+            state:update(function (value)
+                ---@cast value integer
+                return value + 3
+            end)
             assert.is_equal(5, state.value)
             t:finish(1)
         end)
