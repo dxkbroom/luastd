@@ -108,4 +108,41 @@ function process.run(argv, opts) end
 ---@return_overload false, luastd.Error
 function process.try_run(argv, opts) end
 
+---@class luastd.process.PipelineOptions
+---@field cwd?       string | luastd.path.Path
+---@field env?       table<string, string>
+---@field clear_env? boolean
+---@field stdin?     luastd.process.InputMode
+---@field stdout?    luastd.process.OutputMode
+---@field stderr?    "inherit" | "ignore"
+
+---@class luastd.process.PipelineStatus
+---@field success boolean                 True when every stage succeeded.
+---@field stages  luastd.process.Status[] Statuses in argv order.
+
+---@class luastd.process.Pipeline
+local Pipeline = {}
+
+---@return luastd.process.Writer?
+function Pipeline:stdin() end
+
+---@return luastd.process.Reader?
+function Pipeline:stdout() end
+
+---@return (async fun(): string?)
+function Pipeline:lines() end
+
+function Pipeline:kill() end
+
+---@async
+---@return luastd.process.PipelineStatus
+function Pipeline:wait() end
+
+--- Start and connect commands in the current scope.
+---@async
+---@param stages string[][]
+---@param opts?  luastd.process.PipelineOptions
+---@return luastd.process.Pipeline
+function process.pipeline(stages, opts) end
+
 return process

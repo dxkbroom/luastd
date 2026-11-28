@@ -25,6 +25,8 @@ use crate::scheduler::{self, cancellable};
 #[cfg(feature = "env")]
 use crate::env::EnvOverlay;
 
+mod pipeline;
+
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const CHUNK_BYTES: usize = 16 * 1024;
@@ -818,6 +820,14 @@ impl EffectModule for Process {
                         }
                     }
                 }
+            })?,
+        )?;
+        let perms = permissions.clone();
+        module.set(
+            "pipeline",
+            lua.create_async_function(move |lua, (commands, opts): (Table, Option<Table>)| {
+                let perms = perms.clone();
+                async move { pipeline::spawn(&lua, &perms, commands, opts).await }
             })?,
         )?;
         Ok(module)
