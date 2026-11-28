@@ -77,8 +77,8 @@ async.finally(fn, cleanup)      -- cleanup also runs on cancellation (ADR 0005)
 
 fs.read(p) / fs.write(p, s) / fs.list(p) / fs.stat(p)   -- ---@async, raise luastd.FsError
 fs.try_read(p)                  -- ---@return_overload true, string / false, luastd.FsError
-process.run(cmd, args, opts)    -- { code, stdout, stderr }, ---@async
-process.spawn(cmd, args, opts)  -- Process: lines() -> Channel, wait(), kill()
+process.run(argv, opts)         -- { status, stdout, stderr }, ---@async
+process.spawn(argv, opts)       -- live child: lines(), wait(), kill()
 ```
 
 Errors are tables with `kind`, `message` and context such as `path`; a denied
@@ -91,7 +91,7 @@ module returning `function(plugin)`; tinyvi calls it in a fresh supervisor
 scope. The `tinyvi.Plugin` handle has `name`, `config`, `scope`, `log`, `on`,
 `command`, `keymap` and `on_unload`; unloading cancels the scope and removes
 everything registered through the handle. It demonstrates `:Grep` streaming
-`process.spawn("rg")` into a panel, `:bd` cancelling the buffer's scope,
+`process.spawn({ "rg", ... })` into a panel, `:bd` cancelling the buffer's scope,
 permission prompts drawn as a modal, and autosave via `async.debounce`.
 
 ## Stack

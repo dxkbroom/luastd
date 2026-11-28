@@ -1,49 +1,111 @@
 ---@meta luastd.process
 
---- Process spawning, checked against the host's `run` permission.
----
---- The plain functions are async: when the host has not decided yet they wait
---- raises `PermissionDenied`. Errors are raised as `luastd.Error` tables
---- (kind `ProcessError`).
+---@alias luastd.process.OutputMode "pipe" | "inherit" | "ignore" | { file: string | luastd.path.Path }
+---@alias luastd.process.InputMode luastd.process.OutputMode | { bytes: string }
+
+---@class luastd.process.Options
+---@field cwd?       string | luastd.path.Path
+---@field env?       table<string, string>
+---@field clear_env? boolean
+---@field stdin?     luastd.process.InputMode
+---@field stdout?    luastd.process.OutputMode
+---@field stderr?    luastd.process.OutputMode
+
+---@class luastd.process.RunOptions: luastd.process.Options
+---@field max_output_bytes? integer Limit per captured stream, default 8 MiB.
+
+---@class luastd.process.Status
+---@field success boolean
+---@field code?   integer
+---@field signal? integer
+
+---@class luastd.process.Result
+---@field status  luastd.process.Status
+---@field stdout? string
+---@field stderr? string
+
+---@class luastd.process.Reader
+local Reader = {}
+
+--- Read at most n bytes. Returns nil at EOF.
+---@async
+---@param n integer
+---@return string?
+function Reader:read(n) end
+
+--- Read through EOF, bounded by max_bytes (default 8 MiB).
+---@async
+---@param max_bytes? integer
+---@return string
+function Reader:read_all(max_bytes) end
+
+--- Iterate lines without their newline or CRLF delimiter.
+---@return (async fun(): string?)
+function Reader:lines() end
+
+---@class luastd.process.Writer
+local Writer = {}
+
+---@async
+---@param bytes string
+function Writer:write(bytes) end
+
+--- Close the pipe to send EOF.
+---@async
+function Writer:close() end
+
+---@class luastd.process.Child
+local Child = {}
+
+---@return integer
+function Child:pid() end
+
+--- Request forced termination. Wait to observe the reaped status.
+function Child:kill() end
+
+---@async
+---@return luastd.process.Status
+function Child:wait() end
+
+---@return luastd.process.Writer?
+function Child:stdin() end
+
+---@return luastd.process.Reader?
+function Child:stdout() end
+
+---@return luastd.process.Reader?
+function Child:stderr() end
+
+--- Iterate piped stdout lines.
+---@return (async fun(): string?)
+function Child:lines() end
+
+--- Permission-checked subprocesses. Use async.with_timeout around launch and I/O
+--- to apply a deadline to the owning scope.
 ---@class luastd.process
 local process = {}
 
---- Result returned by `process.run`.
----@class luastd.process.Result
----@field code   integer exit code
----@field stdout string
----@field stderr string
-
---- A running/completed process handle returned by `process.spawn`.
----@class luastd.process.ProcessHandle
----@field lines fun(self): fun(): string? iterator over stdout lines
----@field wait  fun(self): integer        exit code
----@field kill  fun(self)
----@field pid   fun(self): integer?
-
---- Run a command and collect its output.
+--- Start a child owned by the current scope.
 ---@async
----@param cmd  string
----@param args string[]?
----@param opts { cwd?: string | luastd.path.Path, env?: table<string, string>, stdin?: string }?
+---@param argv  string[]
+---@param opts? luastd.process.Options
+---@return luastd.process.Child
+function process.spawn(argv, opts) end
+
+--- Run a command and capture both output streams by default.
+---@async
+---@param argv  string[]
+---@param opts? luastd.process.RunOptions
 ---@return luastd.process.Result
-function process.run(cmd, args, opts) end
+function process.run(argv, opts) end
 
---- Like `process.run`, but returns `true, result` or `false, error`.
 ---@async
----@param cmd  string
----@param args string[]?
----@param opts { cwd?: string | luastd.path.Path, env?: table<string, string>, stdin?: string }?
+---@param argv  string[]
+---@param opts? luastd.process.RunOptions
 ---@return boolean ok
 ---@return luastd.process.Result | luastd.Error
-function process.try_run(cmd, args, opts) end
-
---- Spawn a command, returning a handle whose `lines()` iterates stdout.
----@async
----@param cmd  string
----@param args string[]?
----@param opts { cwd?: string | luastd.path.Path, env?: table<string, string>, stdin?: string }?
----@return luastd.process.ProcessHandle
-function process.spawn(cmd, args, opts) end
+---@return_overload true, luastd.process.Result
+---@return_overload false, luastd.Error
+function process.try_run(argv, opts) end
 
 return process

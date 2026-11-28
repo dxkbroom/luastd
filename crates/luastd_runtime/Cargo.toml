@@ -12,6 +12,11 @@ license.workspace = true
 name = "hello"
 required-features = ["luajit52", "vendored"]
 
+[[test]]
+harness = false
+name = "process"
+required-features = ["process"]
+
 [dependencies]
 deno_permissions = { workspace = true }
 fastrand = "2"
@@ -24,6 +29,7 @@ sys_traits = { workspace = true }
 # `sync` for Notify, `macros` for select! (cancellation, luastd.async).
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "sync"] }
 tokio-util = { workspace = true }
+which = { version = "8", optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
@@ -42,7 +48,7 @@ lua54 = ["luastd/lua54", "mlua/lua54"]
 lua55 = ["luastd/lua55", "mlua/lua55"]
 luajit = ["luastd/luajit", "mlua/luajit"]
 luajit52 = ["luastd/luajit52", "mlua/luajit52"]
-process = []
+process = ["dep:which"]
 vendored = ["luastd/vendored", "mlua/vendored"]
 
 # Not `workspace = true`: `Builder::debug` needs one audited `unsafe` call, so

@@ -1,60 +1,104 @@
 ---@diagnostic disable: await-in-sync
-
+local async = require("luastd.async")
 local process = require("luastd.process")
-local path = require("luastd.path")
+---@diagnostic disable-next-line: unresolved-require
+local fixture = require("process_fixture")
+
+local function command(mode, arg)
+    return { fixture.exe, "--fixture", mode, arg }
+end
+
+local function assert_timeout(ok, err)
+    assert.is_false(ok)
+    assert.are.equal("Timeout", err.kind)
+end
 
 describe("luastd.process", function ()
-    describe("run", function ()
-        it("captures stdout and exit code", function ()
-            local r = process.run("echo", { "hello" })
-            assert.is_equal(0, r.code)
-            assert.matches("hello", r.stdout)
-        end)
-
-        it("captures stderr and non-zero exit", function ()
-            local r = process.run("sh", { "-c", "echo oops >&2; exit 3" })
-            assert.is_equal(3, r.code)
-            assert.matches("oops", r.stderr)
-        end)
-
-        it("supports cwd and env and stdin", function ()
-            local r = process.run("sh", { "-c", "pwd; echo $FOO; cat" }, {
-                cwd = path.new("/tmp"),
-                env = { FOO = "bar" },
-                stdin = "fromstdin\n"
-            })
-            assert.is_equal(0, r.code)
-            assert.matches("/tmp", r.stdout)
-            assert.matches("bar", r.stdout)
-            assert.matches("fromstdin", r.stdout)
+    it("captures both outputs while writing binary input", function ()
+        async.with_timeout(5000, function ()
+            local bytes = string.rep("\000\255az", 65536)
+            local result = process.run(command("both"), { stdin = { bytes = bytes } })
+            assert.is_true(result.status.success)
+            assert.are.equal(string.rep("x", 262144) .. bytes, result.stdout)
+            assert.are.equal(string.rep("x", 262144), result.stderr)
         end)
     end)
 
-    describe("try_run", function ()
-        it("returns true on success", function ()
-            local ok, r = process.try_run("echo", { "hi" })
-            assert.is_true(ok)
-            assert.is_equal(0, r.code)
+    it("uses cwd and env and reports nonzero exit as a result", function ()
+        local result = process.run(command("report"), {
+            cwd = fixture.directory,
+            clear_env = true,
+            env = { PROCESS_FIXTURE = "bar" },
+            stdin = { bytes = "input\n" }
+        })
+        assert.is_true(result.status.success)
+        assert.matches("bar\ninput\n", result.stdout, 1, true)
+        assert.are.equal(13, process.run(command("exit", "13")).status.code)
+    end)
+
+    it("bounds capture and rejects sparse argv", function ()
+        local ok, err = process.try_run(command("fill"), { max_output_bytes = 1024 })
+        assert.is_false(ok)
+        assert.are.equal("ProcessError", err.kind)
+        assert.matches("byte limit", err.message, 1, true)
+        ok, err = process.try_run({ [1] = fixture.exe, [3] = "echo" })
+        assert.is_false(ok)
+        assert.are.equal("InvalidArgument", err.kind)
+    end)
+
+    it("returns before exit and supports piped stdin and repeatable waits", function ()
+        async.with_timeout(5000, function ()
+            local child = process.spawn(command("ready-then-echo"), { stdin = "pipe" })
+            assert.are.equal("number", type(child:pid()))
+            local lines = child:lines()
+            assert.are.equal("ready", lines())
+            child:stdin():write("hello\r\n\ntrailing")
+            child:stdin():close()
+            assert.are.equal("hello", lines())
+            assert.are.equal("", lines())
+            assert.are.equal("trailing", lines())
+            assert.is_nil(lines())
+            assert.is_true(child:wait().success)
+            assert.are.equal(0, child:wait().code)
         end)
     end)
 
-    describe("spawn", function ()
-        it("exposes pid, lines, wait", function ()
-            local handle = process.spawn("sh", { "-c", "printf 'line1\\nline2\\n'" })
-            assert.is_not_nil(handle:pid())
-            local lines = {}
-            for line in handle:lines() do
-                table.insert(lines, line)
-            end
-            assert.is_equal(2, #lines)
-            assert.matches("line1", lines[1])
-            assert.is_equal(0, handle:wait())
-        end)
+    it("leaves an outer child running when only the wait times out", function ()
+        local child = process.spawn(command("ready-then-echo"), { stdin = "pipe" })
+        local lines = child:lines()
+        assert.are.equal("ready", lines())
+        local ok, err = pcall(async.with_timeout, 20, function () child:wait() end)
+        assert_timeout(ok, err)
+        child:stdin():write("still running\n")
+        child:stdin():close()
+        assert.are.equal("still running", lines())
+        assert.is_true(child:wait().success)
+    end)
 
-        it("kill does not error", function ()
-            local handle = process.spawn("echo", { "x" })
-            handle:kill()
-            handle:wait()
+    it("terminates and reaps owned children on natural scope exit", function ()
+        local child = async.scope(function ()
+            return process.spawn(command("park"))
         end)
+        assert.is_false(child:wait().success)
+    end)
+
+    it("terminates and reaps children before Timeout escapes", function ()
+        local child
+        local ok, err = pcall(async.with_timeout, 250, function ()
+            child = process.spawn(command("fill"))
+            assert.is_not_nil(assert(child:stdout()):read(1))
+            child:wait()
+        end)
+        assert_timeout(ok, err)
+        assert.is_not_nil(child)
+        assert.is_false(child:wait().success)
+        assert.is_nil(assert(child:stdout()):read(1))
+    end)
+
+    it("terminates a child on request", function ()
+        local child = process.spawn(command("wait-eof"), { stdin = "pipe" })
+        child:kill()
+        child:kill()
+        assert.is_false(child:wait().success)
     end)
 end)

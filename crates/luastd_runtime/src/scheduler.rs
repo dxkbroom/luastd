@@ -94,6 +94,8 @@ pub(crate) struct Node {
     on_cancel: RefCell<Vec<Function>>,
     result: RefCell<Option<(Status, Value)>>,
     done: Notify,
+    #[cfg(feature = "process")]
+    processes: RefCell<Option<Vec<Weak<crate::process::ChildState>>>>,
     /// Lazy jobs are not scheduled until `start_job` is called.
     lazy: Cell<bool>,
     started: Cell<bool>,
@@ -120,10 +122,37 @@ impl Node {
             on_cancel: RefCell::default(),
             result: RefCell::default(),
             done: Notify::new(),
+            #[cfg(feature = "process")]
+            processes: RefCell::new(Some(Vec::new())),
             lazy: Cell::new(false),
             started: Cell::new(true),
             start_notify: Notify::new(),
         })
+    }
+
+    #[cfg(feature = "process")]
+    pub(crate) fn own_process(&self, child: &Rc<crate::process::ChildState>) {
+        let mut processes = self.processes.borrow_mut();
+        let processes = processes.as_mut().expect("process owner was validated");
+        processes.retain(|child| child.strong_count() != 0);
+        processes.push(Rc::downgrade(child));
+    }
+
+    async fn close_processes(&self) {
+        #[cfg(feature = "process")]
+        {
+            let children = self.processes.borrow_mut().take().unwrap_or_default();
+            let children: Vec<_> = children
+                .into_iter()
+                .filter_map(|child| child.upgrade())
+                .collect();
+            for child in &children {
+                child.stop();
+            }
+            for child in children {
+                child.close().await;
+            }
+        }
     }
 
     fn supervisor(&self) -> bool {
@@ -330,6 +359,25 @@ fn current_token(lua: &Lua) -> CancellationToken {
         .unwrap_or_default()
 }
 
+/// Find the owner immediately before launch. Launch and registration do not yield.
+#[cfg(feature = "process")]
+pub(crate) fn process_owner(lua: &Lua) -> Result<(Rc<Node>, CancellationToken)> {
+    let scheduler = scheduler(lua)?;
+    let owner = scheduler.current_node(thread_key(lua));
+    if owner.token.is_cancelled() {
+        return Err(crate::errors::LuaError::cancelled().into());
+    }
+    if !scheduler.running.get() || owner.processes.borrow().is_none() {
+        return Err(crate::errors::LuaError::new(
+            "ProcessError",
+            "process creation requires an active runtime scope",
+        )
+        .into());
+    }
+    let token = owner.token.child_token();
+    Ok((owner, token))
+}
+
 /// Cancel every root child and standalone supervisor job.
 ///
 /// Hosts call this before returning from `Runtime::run` to shut background
@@ -382,6 +430,7 @@ pub(crate) fn open_root(lua: &Lua) -> Result<Rc<Node>> {
 
 /// Wait for the root's children, then stop accepting launches.
 pub(crate) async fn close_root(lua: &Lua, root: &Rc<Node>) -> Result<()> {
+    root.close_processes().await;
     root.wait_children().await;
     let s = scheduler(lua)?;
     let detached = s.detached_jobs();
@@ -389,6 +438,7 @@ pub(crate) async fn close_root(lua: &Lua, root: &Rc<Node>) -> Result<()> {
         job.token.cancel();
     }
     for job in detached {
+        job.close_processes().await;
         job.wait_children().await;
         if !job.is_done() {
             complete(lua, &job, Status::Cancelled, Value::Nil);
@@ -506,6 +556,7 @@ async fn settle(lua: &Lua, node: &Rc<Node>, ok: bool, error: Value) -> Result<(S
             complete(lua, &child, Status::Cancelled, Value::Nil);
         }
     }
+    node.close_processes().await;
     node.wait_children().await;
     if let Some(timer) = node.timer.borrow_mut().take() {
         timer.abort();
