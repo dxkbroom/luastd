@@ -1,14 +1,50 @@
 -- kotlin: kotlinx-coroutines-core/common/test/selects/SelectJobTest.kt@1.11.0
+local async = require("luastd.async")
+local runtest = require("luastd_test").runtest
+
 describe("SelectJobTest", function ()
-    -- defer: Job cancellation and join are available, but luastd has no select
-    -- builder or Job:on_join clause to select a completed job non-suspendingly.
-    pending("testSelectCompleted")
+    -- adapted: cancel a standalone supervisor job before selecting it.
+    it(
+        "testSelectCompleted",
+        runtest(function ()
+            local completed = async.supervisor_job()
+            completed:cancel()
+            local ran = false
+            local other = async.launch(function () ran = true end)
+            assert.is_equal("done", async.select(async.on_join(completed, function () return "done" end)))
+            assert.is_false(ran)
+            async.join(other)
+        end)
+    )
 
-    -- defer: async.join suspends but cannot be raced inside a select clause
-    -- against job cancellation and report selection dispatch order.
-    pending("testSelectIncomplete")
+    -- adapted: use a standalone supervisor and observe completion with a join clause.
+    it(
+        "testSelectIncomplete",
+        runtest(function ()
+            local job = async.supervisor_job()
+            local cancel = async.launch(function ()
+                async.yield()
+                job:cancel()
+            end)
+            assert.is_equal("done", async.select(async.on_join(job, function () return "done" end)))
+            assert.is_true(job:is_completed())
+            async.join(cancel)
+        end)
+    )
 
-    -- defer: launch_lazy is supported, but there is no select on_join clause
-    -- to test whether selecting a lazy job starts it and returns its result.
-    pending("testSelectLazy")
+    it(
+        "testSelectLazy",
+        runtest(function (t)
+            local job = async.launch_lazy(function () t:expect(2) end)
+            t:expect(1)
+            assert.is_equal(
+                "done",
+                async.select(async.on_join(job, function ()
+                        t:expect(3)
+                        return "done"
+                    end))
+            )
+            t:finish(4)
+        end)
+    )
 end)

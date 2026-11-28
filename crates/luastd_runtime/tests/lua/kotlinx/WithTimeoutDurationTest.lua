@@ -4,6 +4,8 @@ local async = require("luastd.async")
 local luastd_test = require("luastd_test")
 local runtest = luastd_test.runtest
 
+---@async
+---@param fn async fun()
 local function error_of(fn)
     local ok, err = pcall(fn)
     assert.is_false(ok)

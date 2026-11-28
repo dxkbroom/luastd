@@ -2,15 +2,11 @@
 -- Cancellation/scope semantics differ in the single-threaded runtime.
 -- kotlin: kotlinx-coroutines-core/common/test/flow/internal/FlowScopeTest.kt@1.11.0
 describe("FlowScopeTest", function ()
-    -- defer: cancellation propagation through flow scopes not yet ported.
+    -- not-applicable: Kotlin's internal flowScope propagates child cancellation
+    -- based on exception identity and lets callers catch cancellation. Lua
+    -- tests the cancellation of individual operators under ADR 0005.
     pending("testCancellation")
-
-    -- defer: cancellation propagation through flow scopes not yet ported.
     pending("testCancellationWithChildCancelled")
-
-    -- defer: suspension-point cancellation not yet ported.
     pending("testCancellationWithSuspensionPoint")
-
-    -- defer: nested scope semantics not yet ported.
     pending("testNestedScopes")
 end)

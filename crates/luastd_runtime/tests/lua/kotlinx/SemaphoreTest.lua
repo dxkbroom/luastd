@@ -4,12 +4,6 @@ local async = require("luastd.async")
 local luastd_test = require("luastd_test")
 local runtest = luastd_test.runtest
 
-local function error_of(fn)
-    local ok, err = pcall(fn)
-    assert.is_false(ok)
-    return err
-end
-
 -- kotlin: kotlinx-coroutines-core/common/test/sync/SemaphoreTest.kt@1.11.0
 describe("SemaphoreTest", function ()
     it(
@@ -88,7 +82,7 @@ describe("SemaphoreTest", function ()
         runtest(function (t)
             local semaphore = async.semaphore(1)
             assert.is_equal(1, semaphore:available_permits())
-            local ok, err = pcall(function ()
+            local ok = pcall(function ()
                 semaphore:with_permit(function ()
                     assert.is_equal(0, semaphore:available_permits())
                     error(luastd_test.TestException())
@@ -105,6 +99,7 @@ describe("SemaphoreTest", function ()
         runtest(function (t)
             local semaphore = async.semaphore(1)
             assert.is_equal(1, semaphore:available_permits())
+            ---@async
             local function f()
                 semaphore:with_permit(function ()
                     assert.is_equal(0, semaphore:available_permits())
@@ -212,13 +207,13 @@ describe("SemaphoreTest", function ()
         runtest(function (t)
             local semaphore = async.semaphore(5, 4)
             assert.is_equal(1, semaphore:available_permits())
-            for i = 1, 4 do
+            for _ = 1, 4 do
                 semaphore:release()
             end
             assert.is_equal(5, semaphore:available_permits())
-            local ok, err = pcall(function () semaphore:release() end)
+            local ok = pcall(function () semaphore:release() end)
             assert.is_false(ok)
-            for i = 1, 5 do
+            for _ = 1, 5 do
                 assert.is_true(semaphore:try_acquire())
             end
             assert.is_false(semaphore:try_acquire())
@@ -229,7 +224,7 @@ describe("SemaphoreTest", function ()
     it("testIllegalArguments", function ()
         local cases = { { -1, 0 }, { 0, 0 }, { 1, -1 }, { 1, 2 } }
         for _, c in ipairs(cases) do
-            local ok, err = pcall(function () async.semaphore(c[1], c[2]) end)
+            local ok = pcall(function () async.semaphore(c[1], c[2]) end)
             assert.is_false(ok)
         end
     end)

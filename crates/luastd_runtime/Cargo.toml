@@ -14,6 +14,8 @@ required-features = ["luajit52", "vendored"]
 
 [dependencies]
 deno_permissions = { workspace = true }
+fastrand = "2"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 luastd = { workspace = true }
 # `async` is an API feature, not a Lua version: hosts still pick the version.
 mlua = { workspace = true, features = ["async"] }

@@ -73,27 +73,42 @@ describe("luastd.async", function ()
             assert.is_true(job:is_completed())
         end)
 
-        it("await_all returns the first value of each, in argument order", function ()
+        it("await_all returns the first value of each, in array order", function ()
             local slow = async.async(function ()
                 async.delay(20)
                 return "slow", "dropped"
             end)
+            local empty = async.async(function () return nil end)
             local fast = async.async(function () return "fast" end)
-            local a, b = async.await_all(slow, fast)
+            local a, b, c = async.await_all({ slow, empty, fast })
             assert.is_equal("slow", a)
-            assert.is_equal("fast", b)
-            assert.is_nil(async.await_all())
+            assert.is_nil(b)
+            assert.is_equal("fast", c)
+            assert.is_nil(async.await_all({}))
         end)
 
-        it("await_all raises the first failure it reaches", function ()
-            local err = error_of(function ()
-                async.supervisor_scope(function ()
-                    local ok = async.async(function () return 1 end)
-                    local bad = async.async(function () error({ kind = "Bad" }) end)
-                    async.await_all(ok, bad)
+        it("await_all rejects a sparse array before starting lazy deferreds", function ()
+            local deferred = async.async_lazy(function () error("unexpected start") end)
+            local err = error_of(function () async.await_all({ [1] = deferred, [3] = deferred }) end)
+            assert.is_equal("InvalidArgument", err.kind)
+            assert.is_false(deferred:is_active())
+            deferred:cancel()
+            async.join(deferred)
+        end)
+
+        it("await_all raises a later failure while the first deferred is pending", function ()
+            async.supervisor_scope(function ()
+                local pending = async.async(function () async.await_cancellation() end)
+                local failure = { kind = "Bad" }
+                local bad = async.async(function () error(failure, 0) end)
+                local err = error_of(function ()
+                    async.with_timeout(1000, function () async.await_all({ pending, bad }) end)
                 end)
+                assert.is_true(rawequal(failure, err))
+                assert.is_true(pending:is_active())
+                pending:cancel()
+                async.join(pending)
             end)
-            assert.is_equal("Bad", err.kind)
         end)
 
         it("pass the job's own scope to the body", function ()
@@ -140,8 +155,7 @@ describe("luastd.async", function ()
                 local d = async.async(function ()
                     async.with_timeout(0, function () end) -- raises a real luastd.Error
                 end)
-                local ok, err = async.try_await(d)
-                assert.is_false(ok)
+                local err = luastd_test.expect_error(async.try_await(d))
                 assert.is_equal("Timeout", err.kind)
                 assert.is_equal("Timeout: Timed out immediately", tostring(err))
             end)
@@ -151,8 +165,7 @@ describe("luastd.async", function ()
             async.scope(function ()
                 local d = async.async(function () async.delay(1000) end)
                 d:cancel()
-                local ok, err = async.try_await(d)
-                assert.is_false(ok)
+                local err = luastd_test.expect_error(async.try_await(d))
                 assert.is_equal("JobCancelled", err.kind)
             end)
         end)
@@ -195,8 +208,9 @@ describe("luastd.async", function ()
         end)
 
         it("try_scope returns false and the body's error", function ()
-            local ok, err = async.try_scope(function () async.with_timeout(0, function () end) end)
-            assert.is_false(ok)
+            local err = luastd_test.expect_error(
+                async.try_scope(function () async.with_timeout(0, function () end) end)
+            )
             assert.is_equal("Timeout", err.kind)
         end)
 
@@ -1002,7 +1016,7 @@ describe("luastd.async", function ()
                         running = running - 1
                     end)
                 end
-                for i = 1, 5 do
+                for _ = 1, 5 do
                     async.launch(worker)
                 end
                 async.delay(100)
@@ -1027,7 +1041,7 @@ describe("luastd.async", function ()
             async.scope(function ()
                 local m = async.mutex()
                 local jobs = {}
-                for i = 1, 5 do
+                for _ = 1, 5 do
                     table.insert(
                         jobs,
                         async.launch(function ()
@@ -1051,7 +1065,7 @@ describe("luastd.async", function ()
             async.scope(function ()
                 local sem = async.semaphore(2)
                 local jobs = {}
-                for i = 1, 6 do
+                for _ = 1, 6 do
                     table.insert(
                         jobs,
                         async.launch(function ()
@@ -1181,7 +1195,7 @@ describe("luastd.async", function ()
 
         it("mutex withLock failure unlocks", function ()
             local m = async.mutex()
-            local ok, err = pcall(function ()
+            local ok = pcall(function ()
                 m:with_lock(function ()
                     assert.is_true(m:is_locked())
                     error({ kind = "TestException" })
@@ -1207,8 +1221,7 @@ describe("luastd.async", function ()
             local o1 = {}
             local o2 = {}
             m:lock(o1)
-            local ok, err = pcall(function () m:unlock(o2) end)
-            assert.is_false(ok)
+            local err = luastd_test.expect_error(pcall(function () m:unlock(o2) end))
             assert.is_equal("IllegalState", err.kind)
             m:unlock(o1)
         end)
@@ -1226,11 +1239,11 @@ describe("luastd.async", function ()
 
         it("semaphore release too many throws", function ()
             local sem = async.semaphore(5, 4)
-            for i = 1, 4 do
+            for _ = 1, 4 do
                 sem:release()
             end
             assert.is_equal(5, sem:available_permits())
-            local ok, err = pcall(function () sem:release() end)
+            local ok = pcall(function () sem:release() end)
             assert.is_false(ok)
         end)
 

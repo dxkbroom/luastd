@@ -18,6 +18,7 @@ use std::future::Future;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use mlua::{AnyUserData, Function, Lua, MultiValue, Result, Table, UserData, UserDataRef, Value};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -25,6 +26,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::errors::cancelled;
+use crate::select::{self, Branch, ClauseKey};
 
 const UNATTACHED_CHILD: usize = usize::MAX;
 
@@ -105,8 +107,6 @@ impl Node {
         token: CancellationToken,
         coroutine_name: Option<String>,
     ) -> Rc<Self> {
-        let coroutine_name =
-            coroutine_name.or_else(|| parent.and_then(|parent| parent.coroutine_name.clone()));
         Rc::new(Self {
             kind,
             parent: parent.map(Rc::downgrade),
@@ -197,6 +197,8 @@ enum Entry {
     Node(Rc<Node>),
     /// Inside `async.finally` cleanup and `on_cancel` handlers.
     NonCancellable,
+    /// A Flow context change preserves the current Job and cancellation token.
+    CoroutineName(Option<String>),
 }
 
 pub(crate) struct Scheduler {
@@ -230,14 +232,6 @@ impl Scheduler {
         self.detached_jobs.borrow().clone()
     }
 
-    fn top(&self, key: usize) -> Entry {
-        self.stacks
-            .borrow()
-            .get(&key)
-            .and_then(|stack| stack.last().cloned())
-            .unwrap_or_else(|| Entry::Node(self.root()))
-    }
-
     fn current_node(&self, key: usize) -> Rc<Node> {
         let stacks = self.stacks.borrow();
         stacks
@@ -245,17 +239,40 @@ impl Scheduler {
             .and_then(|stack| {
                 stack.iter().rev().find_map(|entry| match entry {
                     Entry::Node(node) => Some(node.clone()),
-                    Entry::NonCancellable => None,
+                    Entry::NonCancellable | Entry::CoroutineName(_) => None,
                 })
             })
             .unwrap_or_else(|| self.root())
     }
 
     fn current_token(&self, key: usize) -> CancellationToken {
-        match self.top(key) {
-            Entry::Node(node) => node.token.clone(),
-            Entry::NonCancellable => CancellationToken::new(),
+        self.stacks
+            .borrow()
+            .get(&key)
+            .and_then(|stack| {
+                stack.iter().rev().find_map(|entry| match entry {
+                    Entry::Node(node) => Some(node.token.clone()),
+                    Entry::NonCancellable => Some(CancellationToken::new()),
+                    Entry::CoroutineName(_) => None,
+                })
+            })
+            .unwrap_or_else(|| self.root().token.clone())
+    }
+
+    fn coroutine_name(&self, key: usize, job: &Rc<Node>) -> Option<String> {
+        if Rc::ptr_eq(job, &self.current_node(key)) {
+            let stacks = self.stacks.borrow();
+            if let Some(name) = stacks.get(&key).and_then(|stack| {
+                stack.iter().rev().find_map(|entry| match entry {
+                    Entry::Node(node) => Some(node.coroutine_name.clone()),
+                    Entry::CoroutineName(name) => Some(name.clone()),
+                    Entry::NonCancellable => None,
+                })
+            }) {
+                return name;
+            }
         }
+        job.coroutine_name.clone()
     }
 
     fn push(&self, key: usize, entry: Entry) {
@@ -305,6 +322,12 @@ pub async fn cancellable<F: Future>(lua: &Lua, future: F) -> Option<F::Output> {
         () = token.cancelled() => None,
         value = future => Some(value),
     }
+}
+
+fn current_token(lua: &Lua) -> CancellationToken {
+    scheduler(lua)
+        .map(|s| s.current_token(thread_key(lua)))
+        .unwrap_or_default()
 }
 
 /// Cancel every root child and standalone supervisor job.
@@ -414,7 +437,7 @@ fn spawn(
         kind,
         Some(&parent),
         parent.token.child_token(),
-        coroutine_name,
+        coroutine_name.or_else(|| s.coroutine_name(thread_key(lua), &parent)),
     );
     if lazy {
         child.lazy.set(true);
@@ -581,7 +604,8 @@ struct ChannelState {
     queue: RefCell<VecDeque<(u64, Value)>>,
     next_seq: Cell<u64>,
     taken: Cell<u64>,
-    waiting_receivers: Cell<usize>,
+    waiting_receivers: RefCell<VecDeque<Weak<ReceiveTarget>>>,
+    select_senders: RefCell<VecDeque<Weak<SelectSender>>>,
     closed: Cell<bool>,
     /// The error `close` was called with, if any.
     closed_reason: RefCell<Option<Value>>,
@@ -597,14 +621,52 @@ pub(crate) struct Channel(Rc<ChannelState>);
 
 impl UserData for Channel {}
 
-struct WaitingReceiver(Rc<ChannelState>);
+enum ReceiveTarget {
+    Ordinary {
+        token: CancellationToken,
+        value: RefCell<Option<Value>>,
+    },
+    Select(Branch),
+}
 
-impl Drop for WaitingReceiver {
-    fn drop(&mut self) {
-        self.0
-            .waiting_receivers
-            .set(self.0.waiting_receivers.get() - 1);
+impl ReceiveTarget {
+    fn try_commit(&self, item: &Value) -> bool {
+        match self {
+            Self::Ordinary { token, value } if !token.is_cancelled() => {
+                value.replace(Some(item.clone()));
+                true
+            }
+            Self::Ordinary { .. } => false,
+            Self::Select(branch) => branch.try_commit(|| received(item.clone())),
+        }
     }
+}
+
+struct SelectSender {
+    branch: Branch,
+    value: Value,
+}
+
+struct ChannelRegistration<T> {
+    waiters: Rc<ChannelState>,
+    entry: Weak<T>,
+    queue: fn(&ChannelState) -> &RefCell<VecDeque<Weak<T>>>,
+}
+
+impl<T> Drop for ChannelRegistration<T> {
+    fn drop(&mut self) {
+        (self.queue)(&self.waiters)
+            .borrow_mut()
+            .retain(|entry| !entry.ptr_eq(&self.entry));
+    }
+}
+
+fn received(value: Value) -> MultiValue {
+    MultiValue::from_vec(vec![Value::Boolean(true), value])
+}
+
+fn sent() -> MultiValue {
+    MultiValue::from_vec(vec![Value::Boolean(true)])
 }
 
 /// Semaphore state: a counting permit pool backed by tokio's fair semaphore.
@@ -659,7 +721,8 @@ impl Channel {
             queue: RefCell::default(),
             next_seq: Cell::new(0),
             taken: Cell::new(0),
-            waiting_receivers: Cell::new(0),
+            waiting_receivers: RefCell::default(),
+            select_senders: RefCell::default(),
             closed: Cell::new(false),
             closed_reason: RefCell::default(),
             close_handler_registered: Cell::new(false),
@@ -669,14 +732,60 @@ impl Channel {
         }))
     }
 
+    fn rendezvous(&self) -> bool {
+        self.0.cap == 0 && self.0.overflow == "suspend"
+    }
+
+    fn register<T>(
+        &self,
+        target: &Rc<T>,
+        queue: fn(&ChannelState) -> &RefCell<VecDeque<Weak<T>>>,
+    ) -> ChannelRegistration<T> {
+        let entry = Rc::downgrade(target);
+        queue(&self.0).borrow_mut().push_back(entry.clone());
+        ChannelRegistration {
+            waiters: self.0.clone(),
+            entry,
+            queue,
+        }
+    }
+
+    fn hand_off(&self, value: &Value) -> bool {
+        if !self.0.queue.borrow().is_empty() {
+            return false;
+        }
+        let mut receivers = self.0.waiting_receivers.borrow_mut();
+        while let Some(entry) = receivers.pop_front() {
+            if let Some(receiver) = entry.upgrade()
+                && receiver.try_commit(value)
+            {
+                self.0.changed.notify_waiters();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn take_select_send(&self) -> Option<Value> {
+        let mut senders = self.0.select_senders.borrow_mut();
+        while let Some(entry) = senders.pop_front() {
+            if let Some(sender) = entry.upgrade()
+                && sender.branch.try_commit(sent)
+            {
+                return Some(sender.value.clone());
+            }
+        }
+        None
+    }
+
     /// `"ok"`, `"full"` or `"closed"`; never waits for room.
     fn try_send(&self, value: Value) -> &'static str {
         let state = &self.0;
         if state.cancelled.get() || state.closed.get() {
             return "closed";
         }
-        if state.cap == 0 && state.overflow == "suspend" && state.waiting_receivers.get() == 0 {
-            return "full";
+        if self.rendezvous() {
+            return if self.hand_off(&value) { "ok" } else { "full" };
         }
         let len = state.queue.borrow().len();
         if len < state.cap.max(1) {
@@ -716,6 +825,8 @@ impl Channel {
         }
         if state.closed.get() {
             ("closed", Value::Nil)
+        } else if let Some(value) = self.take_select_send() {
+            ("value", value)
         } else {
             ("empty", Value::Nil)
         }
@@ -729,10 +840,10 @@ impl Channel {
             loop {
                 let notified = state.changed.notified();
                 if state.cancelled.get() {
-                    return Some(None);
+                    return Err("channel_cancelled");
                 }
                 if state.closed.get() {
-                    return None;
+                    return Err("closed");
                 }
                 let len = state.queue.borrow().len();
                 if len < state.cap.max(1) {
@@ -740,7 +851,7 @@ impl Channel {
                     state.next_seq.set(seq + 1);
                     state.queue.borrow_mut().push_back((seq, value));
                     state.changed.notify_waiters();
-                    return Some(Some(seq));
+                    return Ok(seq);
                 }
                 if state.overflow == "drop_latest" {
                     let seq = state.next_seq.get();
@@ -748,7 +859,7 @@ impl Channel {
                     state.queue.borrow_mut().push_back((seq, value));
                     state.queue.borrow_mut().pop_back();
                     state.changed.notify_waiters();
-                    return Some(Some(seq));
+                    return Ok(seq);
                 }
                 if matches!(state.overflow, "conflated" | "drop_oldest") {
                     let seq = state.next_seq.get();
@@ -756,16 +867,15 @@ impl Channel {
                     state.queue.borrow_mut().push_back((seq, value));
                     state.queue.borrow_mut().pop_front();
                     state.changed.notify_waiters();
-                    return Some(Some(seq));
+                    return Ok(seq);
                 }
                 notified.await;
             }
         };
         let seq = match cancellable(lua, wait_for_room).await {
             None => return "cancelled",
-            Some(None) => return "closed",
-            Some(Some(None)) => return "channel_cancelled",
-            Some(Some(Some(seq))) => seq,
+            Some(Err(status)) => return status,
+            Some(Ok(seq)) => seq,
         };
         if state.cap > 0 {
             return "ok";
@@ -801,23 +911,29 @@ impl Channel {
     async fn receive(&self, lua: &Lua, timeout: Option<Duration>) -> (&'static str, Value) {
         let state = &self.0;
         let next = async {
+            let mut waiting: Option<(Rc<ReceiveTarget>, _)> = None;
             loop {
                 let notified = state.changed.notified();
-                let item = state.queue.borrow_mut().pop_front();
-                if let Some((seq, value)) = item {
-                    state.taken.set(state.taken.get().max(seq + 1));
-                    state.changed.notify_waiters();
+                if let Some((target, _)) = &waiting
+                    && let ReceiveTarget::Ordinary { value, .. } = target.as_ref()
+                    && let Some(value) = value.borrow_mut().take()
+                {
                     return Some(value);
                 }
-                if state.closed.get() {
-                    return None;
+                match self.try_receive() {
+                    ("value", value) => return Some(value),
+                    ("empty", _) => {}
+                    _ => return None,
                 }
-                state
-                    .waiting_receivers
-                    .set(state.waiting_receivers.get() + 1);
-                let waiting_receiver = WaitingReceiver(state.clone());
+                if self.rendezvous() && waiting.is_none() {
+                    let target = Rc::new(ReceiveTarget::Ordinary {
+                        token: current_token(lua),
+                        value: RefCell::new(None),
+                    });
+                    let registration = self.register(&target, |state| &state.waiting_receivers);
+                    waiting = Some((target, registration));
+                }
                 notified.await;
-                drop(waiting_receiver);
             }
         };
         let raced = async {
@@ -831,6 +947,52 @@ impl Channel {
             Some(None) => ("timeout", Value::Nil),
             Some(Some(None)) => ("closed", Value::Nil),
             Some(Some(Some(value))) => ("value", value),
+        }
+    }
+
+    async fn select_receive(&self, branch: Branch) -> Result<MultiValue> {
+        let target = Rc::new(ReceiveTarget::Select(branch));
+        let mut registration = None;
+        loop {
+            let notified = self.0.changed.notified();
+            match self.try_receive() {
+                ("value", value) => return Ok(received(value)),
+                ("empty", _) => {}
+                _ => {
+                    return Ok(MultiValue::from_vec(vec![
+                        Value::Boolean(false),
+                        Value::Nil,
+                        self.0.closed_reason.borrow().clone().unwrap_or(Value::Nil),
+                    ]));
+                }
+            }
+            if self.rendezvous() && registration.is_none() {
+                registration = Some(self.register(&target, |state| &state.waiting_receivers));
+            }
+            notified.await;
+        }
+    }
+
+    async fn select_send(&self, branch: Branch, value: Value) -> Result<MultiValue> {
+        let target = Rc::new(SelectSender { branch, value });
+        let mut registration = None;
+        loop {
+            let notified = self.0.changed.notified();
+            match self.try_send(target.value.clone()) {
+                "ok" => return Ok(sent()),
+                "full" => {}
+                _ => {
+                    return Ok(MultiValue::from_vec(vec![
+                        Value::Boolean(false),
+                        Value::Boolean(self.0.cancelled.get()),
+                        self.0.closed_reason.borrow().clone().unwrap_or(Value::Nil),
+                    ]));
+                }
+            }
+            if self.rendezvous() && registration.is_none() {
+                registration = Some(self.register(&target, |state| &state.select_senders));
+            }
+            notified.await;
         }
     }
 
@@ -895,6 +1057,73 @@ fn core(lua: &Lua) -> Result<Table> {
     let core = lua.create_table()?;
     core.set("CANCELLED", cancelled(lua)?)?;
 
+    core.set(
+        "cancellation_probe",
+        lua.create_function(|lua, ()| {
+            let token = current_token(lua);
+            lua.create_function(move |_, ()| Ok(token.is_cancelled()))
+        })?,
+    )?;
+    core.set(
+        "select",
+        lua.create_async_function(|lua, (clauses, unbiased): (Vec<AnyUserData>, bool)| {
+            let token = current_token(&lua);
+            select::wait(lua, token, clauses, unbiased)
+        })?,
+    )?;
+    core.set(
+        "timeout_clause",
+        lua.create_function(|lua, (ms, handler): (f64, Function)| {
+            select::make_clause(lua, handler, None, move |_, _| async move {
+                if ms > 0.0 {
+                    tokio::time::sleep(duration(ms)).await;
+                }
+                Ok(MultiValue::new())
+            })
+        })?,
+    )?;
+    core.set(
+        "job_clause",
+        lua.create_function(|lua, (job, handler): (AnyUserData, Function)| {
+            let job = node(&job)?;
+            let key = ClauseKey::Job(Rc::as_ptr(&job) as usize);
+            select::make_clause(lua, handler, Some(key), move |lua, _| {
+                let job = job.clone();
+                async move {
+                    start_job(&lua, job.clone())?;
+                    job.wait_done().await;
+                    Ok(MultiValue::new())
+                }
+            })
+        })?,
+    )?;
+    core.set(
+        "receive_clause",
+        lua.create_function(
+            |lua, (channel, handler): (UserDataRef<Channel>, Function)| {
+                let channel = channel.clone();
+                let key = ClauseKey::Channel(Rc::as_ptr(&channel.0) as usize);
+                select::make_clause(lua, handler, Some(key), move |_, branch| {
+                    let channel = channel.clone();
+                    async move { channel.select_receive(branch).await }
+                })
+            },
+        )?,
+    )?;
+    core.set(
+        "send_clause",
+        lua.create_function(
+            |lua, (channel, value, handler): (UserDataRef<Channel>, Value, Function)| {
+                let channel = channel.clone();
+                let key = ClauseKey::Channel(Rc::as_ptr(&channel.0) as usize);
+                select::make_clause(lua, handler, Some(key), move |_, branch| {
+                    let channel = channel.clone();
+                    let value = value.clone();
+                    async move { channel.select_send(branch, value).await }
+                })
+            },
+        )?,
+    )?;
     core.set(
         "set_runner",
         lua.create_function(|lua, runner: Function| {
@@ -989,6 +1218,7 @@ fn core(lua: &Lua) -> Result<Table> {
                     Some(parent) => (parent.clone(), parent.token.child_token()),
                     None => (s.current_node(key), s.current_token(key).child_token()),
                 };
+                let coroutine_name = coroutine_name.or_else(|| s.coroutine_name(key, &parent));
                 let scope = Node::new(kind(&name)?, Some(&parent), token, coroutine_name);
                 if parent.is_done() {
                     scope.token.cancel();
@@ -1001,7 +1231,23 @@ fn core(lua: &Lua) -> Result<Table> {
     )?;
     core.set(
         "coroutine_name",
-        lua.create_function(|_, ud: AnyUserData| Ok(node(&ud)?.coroutine_name.clone()))?,
+        lua.create_function(|lua, ud: AnyUserData| {
+            Ok(scheduler(lua)?.coroutine_name(thread_key(lua), &node(&ud)?))
+        })?,
+    )?;
+    core.set(
+        "push_coroutine_name",
+        lua.create_function(|lua, name: Option<String>| {
+            scheduler(lua)?.push(thread_key(lua), Entry::CoroutineName(name));
+            Ok(())
+        })?,
+    )?;
+    core.set(
+        "pop_coroutine_name",
+        lua.create_function(|lua, ()| {
+            scheduler(lua)?.pop(thread_key(lua));
+            Ok(())
+        })?,
     )?;
     core.set(
         "timeout",
@@ -1050,6 +1296,36 @@ fn core(lua: &Lua) -> Result<Table> {
         lua.create_async_function(|lua, ud: AnyUserData| async move {
             let node = node(&ud)?;
             Ok(cancellable(&lua, node.wait_done()).await.is_some())
+        })?,
+    )?;
+    core.set(
+        "wait_all",
+        lua.create_async_function(|lua, handles: Vec<AnyUserData>| async move {
+            let nodes = handles.iter().map(node).collect::<Result<Vec<_>>>()?;
+            let result = cancellable(&lua, async {
+                for job in &nodes {
+                    start_job(&lua, job.clone())?;
+                }
+                let mut waits: FuturesUnordered<_> = nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, job)| async move {
+                        job.wait_done().await;
+                        let result = job.result.borrow();
+                        let (status, _) = result.as_ref().expect("finished job has a result");
+                        (index + 1, *status)
+                    })
+                    .collect();
+                while let Some((index, status)) = waits.next().await {
+                    if status != Status::Ok {
+                        return Ok::<_, mlua::Error>(Some(index));
+                    }
+                }
+                Ok(None)
+            })
+            .await
+            .transpose()?;
+            Ok((result.is_some(), result.flatten()))
         })?,
     )?;
     core.set(

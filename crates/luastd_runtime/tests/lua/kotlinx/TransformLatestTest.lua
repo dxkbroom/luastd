@@ -100,14 +100,104 @@ describe("TransformLatestTest", function ()
         end)
     )
 
-    -- defer: per-transform coroutine contexts are not represented by this operator.
-    pending("testIsolatedContext")
+    -- adapted: use coroutine names to check the source, each transform, and downstream.
+    it(
+        "testIsolatedContext",
+        runtest(function ()
+            local source = flow.new(function (emit)
+                assert.is_equal("source", async.current_context():coroutine_name())
+                emit(4)
+                emit(5)
+            end):flow_on(async.context(async.coroutine_name("source")))
+            ---@async
+            local function transform(emit, value)
+                local name = "switch" .. value
+                local inner = flow.new(function (send)
+                    assert.is_equal(name, async.current_context():coroutine_name())
+                    send(value)
+                end):flow_on(async.context(async.coroutine_name(name)))
+                inner:collect(emit)
+            end
+            local result = async.with_context(async.context(async.coroutine_name("main")), function ()
+                return source:transform_latest(transform):on_each(function ()
+                    assert.is_equal("main", async.current_context():coroutine_name())
+                end):to_list()
+            end)
+            assert.same({ 4, 5 }, result)
+        end)
+    )
 
-    -- defer: these cases depend on failures and cancellation across concurrent
-    -- transform/upstream/downstream coroutines.
-    pending("testFailureInTransform")
-    pending("testFailureDownstream")
-    pending("testFailureUpstream")
+    it(
+        "testFailureInTransform",
+        runtest(function ()
+            local failure = luastd_test.TestException()
+            local cleaned = false
+            ---@async
+            local function transform(emit, value)
+                if value == 1 then
+                    async.finally(function ()
+                        emit(value)
+                        async.await_cancellation()
+                    end, function () cleaned = true end)
+                else
+                    assert.is_true(cleaned)
+                    error(failure, 0)
+                end
+            end
+            local err = luastd_test.expect_error(async.try_scope(function ()
+                    flow.from({ 1, 2 }):transform_latest(transform):collect(function () end)
+                end))
+            assert.is_true(rawequal(failure, err))
+        end)
+    )
+
+    -- adapted: use a downstream channel boundary instead of a named dispatcher.
+    it(
+        "testFailureDownstream",
+        runtest(function ()
+            local failure = luastd_test.TestException()
+            local cleaned = false
+            ---@async
+            local function transform(emit, value)
+                async.finally(function ()
+                    emit(value)
+                    async.await_cancellation()
+                end, function () cleaned = true end)
+            end
+            local err = luastd_test.expect_error(async.try_scope(function ()
+                    flow.of_one(1):transform_latest(transform):buffer(0):collect(function () error(failure, 0) end)
+                end))
+            assert.is_true(rawequal(failure, err))
+            assert.is_true(cleaned)
+        end)
+    )
+
+    -- adapted: use a channel to let the current transform start before upstream fails.
+    it(
+        "testFailureUpstream",
+        runtest(function ()
+            local started = async.channel(1)
+            local failure = luastd_test.TestException()
+            local cleaned = false
+            local source = flow.new(function (emit)
+                emit(1)
+                started:receive()
+                error(failure, 0)
+            end)
+            ---@async
+            local function transform()
+                async.finally(function ()
+                    started:send(true)
+                    async.await_cancellation()
+                end, function () cleaned = true end)
+            end
+            local err = luastd_test.expect_error(async.try_scope(function ()
+                    source:transform_latest(transform):collect(function () end)
+                end))
+            assert.is_true(rawequal(failure, err))
+            assert.is_true(cleaned)
+        end)
+    )
 
     -- adapted: a synchronous transform supports take's early-stop sentinel;
     -- this does not test switching between transform children.

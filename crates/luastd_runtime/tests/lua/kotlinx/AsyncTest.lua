@@ -207,7 +207,8 @@ describe("AsyncTest", function ()
         end)
     )
 
-    -- defer: no standalone `Job()` parent or `CoroutineStart.ATOMIC`.
+    -- not-applicable: Kotlin's atomic start enters the deferred body after its
+    -- parent was cancelled. luastd skips the body of a job cancelled before entry.
     pending("testOverriddenParent")
 
     -- not-applicable: exercises Kotlin's internal incomplete-state handling by using a DisposableHandle as the Deferred result, then calls experimental getCompleted accessors; luastd has no equivalent result-state API.

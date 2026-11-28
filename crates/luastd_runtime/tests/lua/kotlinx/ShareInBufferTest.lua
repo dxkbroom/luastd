@@ -16,7 +16,7 @@ local function check_buffer(replay, expected_capacity)
             end
             emit(-1)
         end)
-        local shared = source:share_in(async.current(), replay)
+        local shared = source:share_in(async.current(), { replay = replay })
         shared:take(n):collect(function (value)
             assert.is_equal(received, value)
             received = received + 1
@@ -36,19 +36,10 @@ describe("ShareInBufferTest", function ()
     it("testReplay10DefaultBuffer", check_buffer(10, 64))
     it("testReplay100DefaultBuffer", check_buffer(100, 100))
 
-    -- defer: buffer fusion does not carry an upstream default buffer through
-    -- share_in; source and shared buffers remain separate.
+    -- not-applicable: upstream buffering and the sharing buffer are
+    -- independent; these cases assert Kotlin’s implicit capacity fusion.
     pending("testDefaultBufferKeepsDefault")
-
-    -- defer: share_in does not fuse buffer(0) into its shared-flow capacity;
-    -- it retains the default 64-slot shared buffer.
     pending("testOverrideDefaultBuffer0")
-
-    -- defer: share_in does not use buffer(10) as its effective shared-flow
-    -- capacity; the source buffer and 64-slot shared buffer remain separate.
     pending("testOverrideDefaultBuffer10")
-
-    -- defer: upstream buffer capacities and replay are not fused into a single
-    -- effective shared buffer; current capacities compose independently.
     pending("testBufferReplaySum")
 end)

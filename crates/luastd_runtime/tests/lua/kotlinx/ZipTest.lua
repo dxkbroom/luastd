@@ -1,6 +1,21 @@
 -- Port of kotlinx.coroutines' ZipTest.
+local async = require("luastd.async")
 local flow = require("luastd.flow")
-local runtest = require("luastd_test").runtest
+local luastd_test = require("luastd_test")
+local runtest = luastd_test.runtest
+
+---@param values  table<integer, string | integer>
+---@param cleanup fun()
+local function hanging_source(values, cleanup)
+    return flow.new(function (emit)
+        async.finally(function ()
+            for _, value in ipairs(values) do
+                emit(value)
+            end
+            async.await_cancellation()
+        end, cleanup)
+    end)
+end
 
 -- kotlin: kotlinx-coroutines-core/common/test/flow/operators/ZipTest.kt@1.11.0
 describe("ZipTest", function ()
@@ -37,7 +52,7 @@ describe("ZipTest", function ()
     it(
         "testEmpty",
         runtest(function ()
-            local result = flow.empty():zip(flow.from({ 1 }), function (a, b) return a end):to_list()
+            local result = flow.empty():zip(flow.from({ 1 }), function (a, _b) return a end):to_list()
             assert.same({}, result)
         end)
     )
@@ -45,7 +60,7 @@ describe("ZipTest", function ()
     it(
         "testEmptyOther",
         runtest(function ()
-            local result = flow.from({ "a" }):zip(flow.empty(), function (a, b) return a end):to_list()
+            local result = flow.from({ "a" }):zip(flow.empty(), function (a, _b) return a end):to_list()
             assert.same({}, result)
         end)
     )
@@ -86,24 +101,167 @@ describe("ZipTest", function ()
         end)
     )
 
-    -- defer: zip materializes both synchronous sources before pairing; it has no
-    -- coroutine children to cancel when the other side completes.
-    pending("testCancelWhenFlowIsDone")
-    pending("testCancelWhenFlowIsDone2")
-    pending("testCancelWhenFlowIsDoneReversed")
+    -- adapted: check the paired output and cleanup of the input that stays open.
+    it(
+        "testCancelWhenFlowIsDone",
+        runtest(function ()
+            local closed = false
+            local live = hanging_source({ "a", "b" }, function () closed = true end)
+            local result = flow.from({ "1", "2" }):zip(live, function (a, b) return a .. b end):to_list()
+            assert.same({ "1a", "2b" }, result)
+            assert.is_true(closed)
+        end)
+    )
 
-    -- defer: flow_on is an identity in the synchronous Flow model, so dispatcher
-    -- isolation and context-preserving concurrent source collection are absent.
-    pending("testContextIsIsolatedReversed")
+    -- adapted: verify that a third emission blocks and is cancelled.
+    it(
+        "testCancelWhenFlowIsDone2",
+        runtest(function ()
+            local closed, accepted_third = false, false
+            local left = flow.new(function (emit)
+                async.finally(function ()
+                    emit("1")
+                    emit("2")
+                    emit("3")
+                    accepted_third = true
+                end, function () closed = true end)
+            end)
+            local result = left:zip(flow.from({ "a", "b" }), function (a, b) return a .. b end):to_list()
+            assert.same({ "1a", "2b" }, result)
+            assert.is_false(accepted_third)
+            assert.is_true(closed)
+        end)
+    )
 
-    -- defer: zip has no structured child jobs; downstream failure cannot cancel
-    -- active upstream collection or its sibling as Kotlin's operator requires.
-    pending("testErrorInDownstreamCancelsUpstream")
-    pending("testErrorCancelsSibling")
+    it(
+        "testCancelWhenFlowIsDoneReversed",
+        runtest(function ()
+            local closed = false
+            local live = hanging_source({ "1", "2" }, function () closed = true end)
+            local finite = flow.new(function (emit)
+                emit("a")
+                emit("b")
+                async.yield()
+            end)
+            local result = finite:zip(live, function (a, b) return a .. b end):to_list()
+            assert.same({ "a1", "b2" }, result)
+            assert.is_true(closed)
+        end)
+    )
 
-    -- defer: synchronous zip cannot observe coroutine cancellation while
-    -- upstream values are collected or emitted.
-    pending("testCancellationUpstream")
-    pending("testCancellationDownstream")
-    pending("testCancellationOfCollector")
+    -- adapted: assert names at each boundary without relying on dispatcher order.
+    it(
+        "testContextIsIsolatedReversed",
+        runtest(function ()
+            local function named_source(value, source_name, operator_name)
+                return flow.new(function (emit)
+                    assert.is_equal(source_name, async.current_context():coroutine_name())
+                    emit(value)
+                    assert.is_equal(source_name, async.current_context():coroutine_name())
+                end):flow_on(async.context(async.coroutine_name(source_name))):on_each(function ()
+                    assert.is_equal(operator_name, async.current_context():coroutine_name())
+                end):flow_on(async.context(async.coroutine_name(operator_name)))
+            end
+            local first = named_source("a", "first", "with")
+            local second = named_source(1, "second", "nested")
+            local result = async.with_context(async.context(async.coroutine_name("main")), function ()
+                return first:zip(second, function (a, b)
+                    assert.is_equal("main", async.current_context():coroutine_name())
+                    return a .. b
+                end):single()
+            end)
+            assert.is_equal("a1", result)
+        end)
+    )
+
+    -- adapted: assert cleanup of both inputs without relying on dispatcher order.
+    it(
+        "testErrorInDownstreamCancelsUpstream",
+        runtest(function ()
+            local left_closed, right_closed = false, false
+            local left = hanging_source({ "a" }, function () left_closed = true end)
+            local right = hanging_source({ 1 }, function () right_closed = true end)
+            local failure = luastd_test.TestException()
+            local err = luastd_test.expect_error(async.try_scope(function ()
+                    left:zip(right):collect(function () error(failure, 0) end)
+                end))
+            assert.is_true(rawequal(failure, err))
+            assert.is_true(left_closed and right_closed)
+        end)
+    )
+
+    -- adapted: observe the original error and sibling cleanup without flow_on.
+    it(
+        "testErrorCancelsSibling",
+        runtest(function ()
+            local left_closed = false
+            local left = hanging_source({ "a" }, function () left_closed = true end)
+            local failure = luastd_test.TestException()
+            local right = flow.new(function (emit)
+                emit(1)
+                error(failure, 0)
+            end)
+            local err = luastd_test.expect_error(async.try_scope(function ()
+                    left:zip(right):collect(function () end)
+                end))
+            assert.is_true(rawequal(failure, err))
+            assert.is_true(left_closed)
+        end)
+    )
+
+    -- adapted: observe cancellation by joining the collector job (ADR 0005).
+    it(
+        "testCancellationUpstream",
+        runtest(function ()
+            local right_closed, delivered = false, false
+            local left = flow.new(function (emit)
+                emit(1)
+                async.current():cancel()
+                async.ensure_active()
+            end)
+            local right = hanging_source({ 1 }, function () right_closed = true end)
+            local collector = async.launch(function ()
+                left:zip(right):collect(function () delivered = true end)
+            end)
+            async.join(collector)
+            assert.is_true(collector:is_cancelled())
+            assert.is_true(delivered and right_closed)
+        end)
+    )
+
+    -- adapted: cancel at a downstream suspension and join the collector (ADR 0005).
+    it(
+        "testCancellationDownstream",
+        runtest(function ()
+            local left_closed, right_closed = false, false
+            local left = hanging_source({ "a" }, function () left_closed = true end)
+            local right = hanging_source({ 1 }, function () right_closed = true end)
+            local collector = async.launch(function ()
+                ---@async
+                local function cancel_collection()
+                    async.current():cancel()
+                    async.yield()
+                end
+                left:zip(right):collect(cancel_collection)
+            end)
+            async.join(collector)
+            assert.is_true(collector:is_cancelled())
+            assert.is_true(left_closed and right_closed)
+        end)
+    )
+
+    it(
+        "testCancellationOfCollector",
+        runtest(function ()
+            local closed = false
+            local left = hanging_source({ "1" }, function () closed = true end)
+            local right = flow.new(function (emit)
+                emit("2")
+                async.yield()
+            end)
+            local result = left:zip(right, function (a, b) return a .. b end):to_list()
+            assert.same({ "12" }, result)
+            assert.is_true(closed)
+        end)
+    )
 end)

@@ -2,11 +2,13 @@
 
 mod common;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::pin::Pin;
 use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
 
-use luastd_runtime::mlua::{Function, Lua, Result, Table, Value};
-use luastd_runtime::{Runtime, cancel_jobs, set_unhandled_handler};
+use luastd_runtime::mlua::{Function, Lua, MultiValue, Result, Table, Value};
+use luastd_runtime::{Runtime, SelectWait, cancel_jobs, select_clause, set_unhandled_handler};
 
 fn runtime() -> Runtime {
     Runtime::builder().build().unwrap()
@@ -19,6 +21,132 @@ fn async_spec() {
         "luastd_async_spec.lua",
         include_str!("lua/luastd_async_spec.lua"),
     );
+}
+
+#[test]
+fn select_matches_two_rendezvous_clauses_and_withdraws_cancelled_receives() {
+    runtime()
+        .run(async |lua| {
+            lua.load(
+                r#"
+                local async = require("luastd.async")
+                async.with_timeout(1000, function ()
+                    local channel = async.channel()
+                    local waiting = async.launch(function ()
+                        async.select(channel:on_receive(function () error("cancelled receiver ran") end))
+                    end)
+                    async.yield()
+                    waiting:cancel()
+                    assert(not channel:try_send(0))
+                    async.join(waiting)
+
+                    for _, send_first in ipairs({ true, false }) do
+                        local sent, received = false, nil
+                        local function send()
+                            async.select(channel:on_send(42, function () sent = true end))
+                        end
+                        local function receive()
+                            received = async.select(channel:on_receive(function (value) return value end))
+                        end
+                        local peer = async.launch(send_first and send or receive)
+                        async.yield()
+                        if send_first then receive() else send() end
+                        async.join(peer)
+                        assert(sent and received == 42)
+                    end
+                end)
+                "#,
+            )
+            .exec_async()
+            .await
+        })
+        .unwrap();
+}
+
+#[test]
+fn select_host_clauses_are_reusable_and_unregister_before_the_handler() {
+    #[derive(Default)]
+    struct Gate {
+        value: Cell<Option<i64>>,
+        waker: RefCell<Option<Waker>>,
+        drops: Cell<usize>,
+    }
+
+    struct Wait(Rc<Gate>);
+
+    impl SelectWait for Wait {
+        fn poll_commit(
+            self: Pin<&mut Self>,
+            _: &Lua,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<MultiValue>> {
+            if let Some(value) = self.0.value.take() {
+                return Poll::Ready(Ok(MultiValue::from_vec(vec![Value::Integer(value)])));
+            }
+            self.0.waker.replace(Some(cx.waker().clone()));
+            Poll::Pending
+        }
+    }
+
+    impl Drop for Wait {
+        fn drop(&mut self) {
+            self.0.waker.replace(None);
+            self.0.drops.set(self.0.drops.get() + 1);
+        }
+    }
+
+    let gate = Rc::new(Gate::default());
+    runtime()
+        .run(async |lua| {
+            let for_clause = gate.clone();
+            let for_signal = gate.clone();
+            let for_check = gate.clone();
+            lua.globals().set(
+                "on_host_ready",
+                lua.create_function(move |lua, handler: Function| {
+                    let gate = for_clause.clone();
+                    select_clause(lua, handler, move || Wait(gate.clone()))
+                })?,
+            )?;
+            lua.globals().set(
+                "signal_host",
+                lua.create_function(move |_, value: i64| {
+                    for_signal.value.set(Some(value));
+                    if let Some(waker) = for_signal.waker.take() {
+                        waker.wake();
+                    }
+                    Ok(())
+                })?,
+            )?;
+            lua.globals().set(
+                "host_wait_is_registered",
+                lua.create_function(move |_, ()| Ok(for_check.waker.borrow().is_some()))?,
+            )?;
+            lua.load(
+                r#"
+                local async = require("luastd.async")
+                local selecting_thread = coroutine.running()
+                local host = on_host_ready(function (value)
+                    assert(not host_wait_is_registered())
+                    assert(coroutine.running() == selecting_thread)
+                    async.yield()
+                    return nil, value
+                end)
+                assert(async.select(host, async.on_timeout(0, function () return "timer" end)) == "timer")
+                assert(not host_wait_is_registered())
+                local sender = async.launch(function () signal_host(42) end)
+                local first, second = async.with_timeout(1000, function ()
+                    return async.select(host)
+                end)
+                assert(first == nil and second == 42)
+                async.join(sender)
+                "#,
+            )
+            .exec_async()
+            .await
+        })
+        .unwrap();
+    assert_eq!(gate.drops.get(), 2);
 }
 
 #[test]

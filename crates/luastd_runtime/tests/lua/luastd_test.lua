@@ -271,6 +271,19 @@ function M.hang(on_cancellation)
     async.finally(function () async.delay(math.huge) end, on_cancellation or function () end)
 end
 
+--- Verify that a protected call failed with a structured luastd error.
+---@param ok    boolean
+---@param value any?
+---@return luastd.Error
+function M.expect_error(ok, value)
+    assert.is_false(ok)
+    assert(type(value) == "table", "expected a structured luastd error")
+    local err = value --[[@as luastd.Error]]
+    assert(type(err.kind) == "string", "expected an error kind")
+    assert(type(err.message) == "string", "expected an error message")
+    return err
+end
+
 --- kotlinx's `TestException`: a `luastd.Error` of that kind.
 ---@param message? string
 ---@return luastd.Error

@@ -1,6 +1,4 @@
--- Port of kotlinx.coroutines' AwaitTest (see AGENTS.md, "Kotlin test
--- ports"). luastd has `async.await_all` and `async.join`, but no lazy jobs,
--- CompletableDeferred, or `joinAll` helper.
+-- Port of kotlinx.coroutines' AwaitTest (see AGENTS.md, "Kotlin test ports").
 ---@diagnostic disable: await-in-sync
 
 local async = require("luastd.async")
@@ -33,7 +31,7 @@ describe("AwaitTest", function ()
             end)
             t:expect(2)
             assert.is_true(second:is_active())
-            local a, b = async.await_all(first, second)
+            local a, b = async.await_all({ first, second })
             assert.is_equal("OK", a)
             assert.is_equal(1, b)
             t:expect(5)
@@ -43,15 +41,36 @@ describe("AwaitTest", function ()
         end)
     )
 
-    -- defer: no `CoroutineStart.LAZY` or lazy deferred start operation.
-    pending("testAwaitAllLazy")
+    -- adapted: the first deferred waits for a signal from the second to
+    -- verify both lazy jobs start before await_all waits for either result.
+    it(
+        "testAwaitAllLazy",
+        runtest(function (t)
+            local ready = async.completable_deferred()
+            local first = async.async_lazy(function ()
+                t:expect(2)
+                async.await(ready)
+                return 1
+            end)
+            local second = async.async_lazy(function ()
+                t:expect(3)
+                ready:complete(true)
+                return 2
+            end)
+            t:expect(1)
+            local a, b = async.await_all({ first, second })
+            assert.is_equal(1, a)
+            assert.is_equal(2, b)
+            t:finish(4)
+        end)
+    )
 
     it(
         "testAwaitAllTyped",
         runtest(function ()
             local d1 = async.async(function () return 1 end)
             local d2 = async.async(function () return "" end)
-            local a, b = async.await_all(d1, d2)
+            local a, b = async.await_all({ d1, d2 })
             assert.is_equal(1, a)
             assert.is_equal("", b)
         end)
@@ -77,7 +96,7 @@ describe("AwaitTest", function ()
                     async.delay(math.huge)
                 end)
                 t:expect(2)
-                local err = error_of(function () async.await_all(first, failed, sibling) end)
+                local err = error_of(function () async.await_all({ first, failed, sibling }) end)
                 assert.is_equal("TestException", err.kind)
                 assert.is_true(sibling:is_active())
                 sibling:cancel()
@@ -89,7 +108,7 @@ describe("AwaitTest", function ()
     )
 
     -- adapted: both errors remain independently awaitable in a supervisor
-    -- scope; `await_all` reports the first failed argument.
+    -- scope; the first deferred to fail determines the error.
     it(
         "testAwaitAllMultipleExceptions",
         runtest(function (t)
@@ -103,7 +122,7 @@ describe("AwaitTest", function ()
                     error(luastd_test.TestException())
                 end)
                 t:expect(1)
-                local err = error_of(function () async.await_all(first, second) end)
+                local err = error_of(function () async.await_all({ first, second }) end)
                 assert.is_equal("TestException", err.kind)
                 t:expect(3)
                 t:finish(4)
@@ -116,7 +135,7 @@ describe("AwaitTest", function ()
         runtest(function (t)
             local outer = async.async(function ()
                 local inner = async.async(function () async.delay(math.huge) end)
-                async.await_all(inner)
+                async.await_all({ inner })
                 t:expect_unreached()
             end)
             async.yield()
@@ -141,7 +160,7 @@ describe("AwaitTest", function ()
                 return 2
             end)
             t:expect(2)
-            local a, b = async.await_all(first, second)
+            local a, b = async.await_all({ first, second })
             assert.is_equal(1, a)
             assert.is_equal(2, b)
             t:finish(4)
@@ -161,7 +180,7 @@ describe("AwaitTest", function ()
                 async.yield()
                 local sibling = scope:async(function () t:expect(4) end)
                 t:expect(2)
-                local err = error_of(function () async.await_all(failed, sibling) end)
+                local err = error_of(function () async.await_all({ failed, sibling }) end)
                 assert.is_equal("TestException", err.kind)
                 t:expect(3)
                 assert.is_true(sibling:is_active())
@@ -172,18 +191,74 @@ describe("AwaitTest", function ()
         end)
     )
 
-    -- defer: no CompletableDeferred or externally completed deferreds.
-    pending("testAwaitAllFullyCompleted")
-    -- defer: no CompletableDeferred or collection-based `awaitAll` extension.
-    pending("testAwaitOnSet")
-    -- defer: no CompletableDeferred or externally completed failed deferreds.
-    pending("testAwaitAllFullyCompletedExceptionally")
+    it(
+        "testAwaitAllFullyCompleted",
+        runtest(function (t)
+            local first = async.completable_deferred()
+            local second = async.completable_deferred()
+            first:complete("first")
+            second:complete("second")
+            async.join_all(first, second)
+            local unrelated = async.async(function () t:expect(3) end)
+            t:expect(1)
+            local a, b = async.await_all({ first, second })
+            assert.is_equal("first", a)
+            assert.is_equal("second", b)
+            t:expect(2)
+            async.await(unrelated)
+            t:finish(4)
+        end)
+    )
+    it(
+        "testAwaitOnSet",
+        runtest(function (t)
+            local first = async.completable_deferred()
+            local second = async.completable_deferred()
+            first:complete("first")
+            second:complete("second")
+            local jobs = {
+                first,
+                second,
+                async.async(function ()
+                    t:expect(2)
+                    return "third"
+                end)
+            }
+            t:expect(1)
+            local a, b, c = async.await_all(jobs)
+            assert.is_equal("first", a)
+            assert.is_equal("second", b)
+            assert.is_equal("third", c)
+            t:finish(3)
+        end)
+    )
+    -- adapted: the supervisor scope isolates the failed inputs from the waiter.
+    it(
+        "testAwaitAllFullyCompletedExceptionally",
+        runtest(function (t)
+            async.supervisor_scope(function ()
+                local first = async.completable_deferred()
+                local second = async.completable_deferred()
+                local failure = luastd_test.TestException()
+                first:complete_exceptionally(failure)
+                second:complete_exceptionally(failure)
+                async.join_all(first, second)
+                local unrelated = async.async(function () t:expect(3) end)
+                t:expect(1)
+                local err = error_of(function () async.await_all({ first, second }) end)
+                assert.is_true(rawequal(failure, err))
+                t:expect(2)
+                async.await(unrelated)
+                t:finish(4)
+            end)
+        end)
+    )
 
     it(
         "testAwaitAllSameJobMultipleTimes",
         runtest(function ()
             local deferred = async.async(function () return "OK" end)
-            local a, b, c = async.await_all(deferred, deferred, deferred)
+            local a, b, c = async.await_all({ deferred, deferred, deferred })
             assert.is_equal("OK", a)
             assert.is_equal("OK", b)
             assert.is_equal("OK", c)
@@ -211,7 +286,7 @@ describe("AwaitTest", function ()
         "testAwaitAllEmpty",
         runtest(function (t)
             t:expect(1)
-            assert.is_nil(async.await_all())
+            assert.is_nil(async.await_all({}))
             t:finish(2)
         end)
     )
@@ -235,8 +310,16 @@ describe("AwaitTest", function ()
         end)
     )
 
-    -- defer: no lazy launch or `CoroutineStart.LAZY`.
-    pending("testJoinAllLazy")
+    it(
+        "testJoinAllLazy",
+        runtest(function (t)
+            local deferred = async.async_lazy(function () t:expect(2) end)
+            local job = async.launch_lazy(function () t:expect(3) end)
+            t:expect(1)
+            async.join_all(deferred, job)
+            t:finish(4)
+        end)
+    )
 
     -- adapted: join each job; as in Kotlin, joining does not rethrow a
     -- deferred's failure.
@@ -319,9 +402,8 @@ describe("AwaitTest", function ()
         end)
     )
 
-    -- defer: no CompletableDeferred or Deferred delegation/wrapper mechanism.
+    -- not-applicable: Kotlin implements Deferred through interface delegation;
+    -- luastd waits on runtime-issued Deferred handles.
     pending("testAwaitAllDelegates")
-    -- defer: no CompletableDeferred, Deferred delegation, or cancellable
-    -- deferred interface to wrap.
     pending("testCancelAwaitAllDelegate")
 end)

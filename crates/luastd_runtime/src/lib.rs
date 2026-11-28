@@ -47,6 +47,7 @@ mod prompt;
 mod runtime;
 mod sandbox;
 mod scheduler;
+mod select;
 
 pub use builder::{Builder, NoPermissions, WithPermissions};
 #[cfg(feature = "env")]
@@ -59,6 +60,7 @@ pub use process::Process;
 pub use prompt::{PromptDecision, PromptRequest, Prompter};
 pub use runtime::Runtime;
 pub use scheduler::{UnhandledHandler, cancel_jobs, cancellable, set_unhandled_handler};
+pub use select::{SelectWait, select_clause};
 
 pub use deno_permissions;
 pub use luastd;

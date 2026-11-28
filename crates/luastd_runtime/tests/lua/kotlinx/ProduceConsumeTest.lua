@@ -2,6 +2,7 @@
 local async = require("luastd.async")
 local runtest = require("luastd_test").runtest
 
+---@async
 local function test_producer(messages, capacity)
     local sent_all = false
     local producer = async.produce(function (channel)

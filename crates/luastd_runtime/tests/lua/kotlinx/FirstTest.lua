@@ -38,9 +38,9 @@ describe("FirstTest", function ()
         "testNulls",
         runtest(function ()
             local source = flow.new(function (emit)
-                    emit(nil)
-                    emit(1)
-                end)
+                emit(nil)
+                emit(1)
+            end)
             assert.is_nil(source:first())
             assert.is_nil(source:first(function (value) return value == nil end))
             assert.is_equal(1, source:first(function (value) return value ~= nil end))
@@ -78,7 +78,7 @@ describe("FirstTest", function ()
     it(
         "testEmptyFlow",
         runtest(function ()
-            local ok, err = pcall(function () flow.empty():first() end)
+            local ok = pcall(function () flow.empty():first() end)
             assert.is_false(ok)
         end)
     )
@@ -154,9 +154,9 @@ describe("FirstTest", function ()
         runtest(function ()
             local nil_value = {}
             local source = flow.new(function (emit)
-                    emit(nil)
-                    emit("after nil")
-                end)
+                emit(nil)
+                emit("after nil")
+            end)
             local collected = {}
             source:collect(function (value)
                 collected[#collected + 1] = value == nil and nil_value or value
@@ -203,11 +203,11 @@ describe("FirstTest", function ()
         end)
     )
 
-    -- defer: the private BREAK sentinel is not exposed as the internal
-    -- AbortFlowException that this Kotlin case catches as cancellation.
+    -- not-applicable: Kotlin constructs and catches its internal AbortFlowException;
+    -- Lua's early-termination sentinel is private.
     pending("testAbortFlowException")
 
-    -- defer: ADR 0005 makes cancellation uncatchable by Lua pcall, so the
-    -- Kotlin test's cancellation-finalizer flow cannot continue as written.
+    -- not-applicable: the Kotlin test catches cancellation from inside cleanup;
+    -- Lua cancellation bypasses pcall (ADR 0005).
     pending("testFirstThrowOnCancellation")
 end)

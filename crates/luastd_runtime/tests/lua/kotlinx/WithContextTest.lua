@@ -183,7 +183,7 @@ describe("WithContextTest", function ()
         runtest(function ()
             local context_job
             async.with_context(async.context(), function (scope)
-                context_job = scope:coroutine_context():job()
+                context_job = assert(scope:coroutine_context():job())
                 assert.is_true(context_job:is_active())
             end)
             assert.is_true(context_job:is_completed())

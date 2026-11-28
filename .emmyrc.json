@@ -10,7 +10,9 @@
       "./crates/luastd_runtime/definitions/"
     ],
     "ignoreDir": [
-      ".lux"
+      ".lux",
+      "target",
+      "examples/tinyvi/target"
     ]
   },
   "hint": {

@@ -1,6 +1,8 @@
 local async = require("luastd.async")
 local flow = require("luastd.flow")
-local runtest = require("luastd_test").runtest
+local luastd_test = require("luastd_test")
+local runtest = luastd_test.runtest
+local background_failure = luastd_test.TestException()
 
 -- kotlin: kotlinx-coroutines-core/common/test/flow/sharing/StateInTest.kt@1.11.0
 describe("StateInTest", function ()
@@ -9,7 +11,8 @@ describe("StateInTest", function ()
         runtest(function ()
             local state = flow.of_one("OK"):state_in(async.current())
             local context = async.context(async.coroutine_name("fusion"))
-            assert.is_nil(state.set_value)
+            local method = "set_value"
+            assert.is_nil(state[method])
             assert.is_true(rawequal(state, state:cancellable()))
             assert.is_true(rawequal(state, state:distinct_until_changed()))
             assert.is_true(rawequal(state, state:flow_on(context)))
@@ -60,12 +63,39 @@ describe("StateInTest", function ()
         end)
     )
 
-    -- defer: observing a failure after returning the initial state requires access to the
-    -- sharing Job's completion cause or a CoroutineExceptionHandler.
-    pending("testUpstreamFailedWithInitialValue")
+    -- adapted: the supervisor reports the sharing failure and the state
+    -- retains the last published value.
+    it(
+        "testUpstreamFailedWithInitialValue",
+        runtest({ unhandled = { function (err) return rawequal(background_failure, err) end } }, function ()
+            async.supervisor_scope(function (owner)
+                local release = async.channel(1)
+                local source = flow.new(function (emit)
+                    emit("OK")
+                    release:receive()
+                    error(background_failure, 0)
+                end)
+                local state = source:state_in(owner, "initial")
+                assert.is_equal("initial", state.value)
+                assert.is_equal("OK", state:first(function (value) return value == "OK" end))
+                release:send(true)
+                assert.is_equal("OK", state.value)
+            end)
+        end)
+    )
 
-    -- defer: immediate background failures need the CoroutineExceptionHandler API.
-    pending("testUpstreamFailedImmediatelyWithInitialValue")
+    -- adapted: an eager state with an explicit initial value survives a failure
+    -- before the first emission and reports the original error to its owner.
+    it(
+        "testUpstreamFailedImmediatelyWithInitialValue",
+        runtest({ unhandled = { function (err) return rawequal(background_failure, err) end } }, function ()
+            local state = async.supervisor_scope(function (owner)
+                local source = flow.new(function () error(background_failure, 0) end)
+                return source:state_in(owner, "initial")
+            end)
+            assert.is_equal("initial", state.value)
+        end)
+    )
 
     -- adapted: the no-initial overload suspends through the first upstream emission.
     it(
@@ -84,8 +114,7 @@ describe("StateInTest", function ()
     it(
         "testThrowsNoSuchElementExceptionOnEmptyFlow",
         runtest(function (t)
-            local ok, err = pcall(function () flow.empty():state_in(async.current()) end)
-            assert.is_false(ok)
+            local err = luastd_test.expect_error(pcall(function () flow.empty():state_in(async.current()) end))
             assert.is_equal("NoSuchElementException", err.kind)
             assert.is_true(async.is_active())
             t:finish(1)

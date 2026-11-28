@@ -3,6 +3,7 @@ local async = require("luastd.async")
 local luastd_test = require("luastd_test")
 local runtest = luastd_test.runtest
 
+---@async
 local function cancel_on_completion()
     local source = async.channel()
     local produced = async.produce(function ()
@@ -166,8 +167,7 @@ describe("ProduceTest", function ()
                 for i = 0, 4 do
                     assert.is_equal(i, channel:receive())
                 end
-                local ok, err = pcall(function () channel:receive() end)
-                assert.is_false(ok)
+                local err = luastd_test.expect_error(pcall(function () channel:receive() end))
                 assert.is_equal("ChannelClosed", err.kind)
             end)
         end)
@@ -182,8 +182,7 @@ describe("ProduceTest", function ()
     it(
         "testProduceWithInvalidCapacity",
         runtest(function ()
-            local ok, err = pcall(function () async.produce(function () end, -3) end)
-            assert.is_false(ok)
+            local err = luastd_test.expect_error(pcall(function () async.produce(function () end, -3) end))
             assert.is_equal("InvalidArgument", err.kind)
         end)
     )

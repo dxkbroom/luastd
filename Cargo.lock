@@ -510,6 +510,8 @@ name = "luastd_runtime"
 version = "0.0.1"
 dependencies = [
  "deno_permissions",
+ "fastrand",
+ "futures-util",
  "luastd",
  "mlua",
  "serde_json",

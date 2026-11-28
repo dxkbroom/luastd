@@ -44,6 +44,13 @@ function Scope:coroutine_context() end
 ---@return luastd.async.Job
 function Scope:launch(context_or_body, body) end
 
+--- Create a child job in this scope without starting it.
+---@overload fun(self: luastd.async.Scope, context: luastd.async.CoroutineContext, body: async fun(scope: luastd.async.Scope)): luastd.async.Job
+---@param context_or_body luastd.async.CoroutineContext | async fun(scope: luastd.async.Scope)
+---@param body?           async fun(scope: luastd.async.Scope)
+---@return luastd.async.Job
+function Scope:launch_lazy(context_or_body, body) end
+
 --- Start a child job in this scope that produces values.
 ---@generic T...
 ---@param body async fun(scope: luastd.async.Scope): T...
@@ -203,13 +210,54 @@ function async.await(deferred) end
 ---@return_overload false, luastd.Error
 function async.try_await(deferred) end
 
---- Await each deferred in argument order and return the first value of each,
---- so there is one result per argument even when a body returns several.
---- Raises the first failure reached in that order.
+--- An opaque operation and handler for a selection.
+---@class luastd.async.SelectClause<R...>
+local SelectClause = {}
+
+--- Commit the first ready clause and return the selected handler's results.
+--- Clauses that are ready at the same poll are considered in argument order.
 ---@async
----@param ... luastd.async.Deferred
+---@generic R...
+---@param ... luastd.async.SelectClause<R...>
+---@return R...
+function async.select(...) end
+
+--- Like `select`, with clause order randomized for each invocation.
+---@async
+---@generic R...
+---@param ... luastd.async.SelectClause<R...>
+---@return R...
+function async.select_unbiased(...) end
+
+--- Create a timer clause. Non-positive durations are immediately ready.
+---@generic R...
+---@param ms      number
+---@param handler async fun(): R...
+---@return luastd.async.SelectClause<R...>
+function async.on_timeout(ms, handler) end
+
+--- Create a clause that waits for a job to finish, like `async.join`.
+---@generic R...
+---@param job     luastd.async.Job
+---@param handler async fun(): R...
+---@return luastd.async.SelectClause<R...>
+function async.on_join(job, handler) end
+
+--- Create a clause that supplies the deferred's results, like `async.await`.
+---@generic T...
+---@generic R...
+---@param deferred luastd.async.Deferred<T...>
+---@param handler  async fun(...: T...): R...
+---@return luastd.async.SelectClause<R...>
+function async.on_await(deferred, handler) end
+
+--- Start any lazy deferreds and wait for the whole array concurrently.
+--- Return the first value of each deferred, in array order. Raise as soon
+--- as an input finishes with failure or cancellation.
+---@async
+---@param deferreds luastd.async.Deferred[]
 ---@return any ...
-function async.await_all(...) end
+function async.await_all(deferreds) end
 
 --- Run `body` in a new scope and wait for its children. A failing child
 --- cancels the scope; its error is raised here. Returns the body's values.
@@ -424,6 +472,25 @@ function Channel:receive() end
 ---@return_overload false, nil, luastd.Error
 function Channel:receive_catching() end
 
+--- Create a send clause. The handler runs after the value is sent.
+---@generic R...
+---@param value   T
+---@param handler async fun(channel: luastd.async.Channel<T>): R...
+---@return luastd.async.SelectClause<R...>
+function Channel:on_send(value, handler) end
+
+--- Create a receive clause. Selecting a closed channel raises its close error.
+---@generic R...
+---@param handler async fun(value: T): R...
+---@return luastd.async.SelectClause<R...>
+function Channel:on_receive(handler) end
+
+--- Create a receive clause that reports closure as `false, nil, err`.
+---@generic R...
+---@param handler async fun(ok: boolean, value: T?, err: luastd.Error?): R...
+---@return luastd.async.SelectClause<R...>
+function Channel:on_receive_catching(handler) end
+
 --- Close the channel; waiting receivers see the end of the stream. `cause`
 --- becomes the error that receivers and senders raise instead of
 --- `ChannelClosed`.
@@ -469,7 +536,7 @@ function Channel:iter() end
 --- returns `false`. However it ends, including an error or cancellation, the
 --- channel is cancelled, so its producer stops.
 ---@async
----@param fn fun(value: T): boolean?
+---@param fn async fun(value: T): boolean?
 function Channel:each(fn) end
 
 --- A channel that emits a value once `ms` milliseconds pass without a newer
@@ -585,5 +652,11 @@ function async.mutex(locked) end
 ---@param acquired? integer
 ---@return luastd.async.Semaphore
 function async.semaphore(n, acquired) end
+
+--- Internal constructor shared with other runtime modules.
+---@param kind    string
+---@param message string
+---@return luastd.Error
+function async._new_error(kind, message) end
 
 return async

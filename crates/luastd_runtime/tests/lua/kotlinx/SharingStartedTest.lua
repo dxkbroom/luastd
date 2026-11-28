@@ -4,11 +4,16 @@ local flow = require("luastd.flow")
 local runtest = require("luastd_test").runtest
 
 ---@async
+---@param policy luastd.flow.SharingStarted
 local function observe(policy)
     local counts = flow.mutable_state_flow(0)
     local commands = async.channel(16)
     local collector = async.launch(function ()
-        policy:command(counts):collect(function (command) commands:send(command) end)
+        policy:command(
+            counts --[[@as luastd.flow.StateFlow<integer>]]
+        ):collect(function (command)
+            commands:send(command)
+        end)
     end)
     async.yield()
     return counts, commands, collector

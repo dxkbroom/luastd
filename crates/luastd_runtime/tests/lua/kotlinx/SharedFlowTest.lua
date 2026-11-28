@@ -108,6 +108,8 @@ describe("SharedFlowTest", function ()
         end)
     )
 
+    -- adapted: the collector acknowledges admission independently of when the
+    -- producer is next scheduled. Check that reset preserves the queued value.
     it(
         "testRendezvousSharedFlowReset",
         runtest(function (t)
@@ -140,7 +142,6 @@ describe("SharedFlowTest", function ()
             local emitter = async.launch(function ()
                 t:expect(6)
                 shared:emit(6)
-                t:expect(12)
             end)
             async.yield()
             t:expect(7)
@@ -153,12 +154,12 @@ describe("SharedFlowTest", function ()
             received_six:receive()
             t:expect(11)
             async.join(emitter)
-            t:expect(13)
+            t:expect(12)
             assert.is_false(shared:try_emit(13))
             collector:cancel()
             async.yield()
             assert.same({ 3, 6 }, received)
-            t:finish(14)
+            t:finish(13)
         end)
     )
 
@@ -542,9 +543,61 @@ describe("SharedFlowTest", function ()
         end)
     )
 
-    -- defer: the test sweeps replay/buffer capacity combinations and checks
-    -- replayCache plus tryEmit suspension; those semantics are not implemented.
-    pending("testDifferentBufferedFlowCapacities")
+    -- adapted: subscription barriers fill the shared buffer deterministically.
+    it(
+        "testDifferentBufferedFlowCapacities",
+        runtest(function (_, scope)
+            for replay = 0, 10 do
+                for extra = 0, 5 do
+                    local capacity = replay + extra
+                    if capacity > 0 then
+                        local shared = flow.mutable_shared_flow(replay, extra)
+                        for _ = 1, 3 do
+                            for value = 1, 12 do
+                                assert.is_true(shared:try_emit(value))
+                            end
+                            local expected = {}
+                            for value = 13 - replay, 12 do
+                                expected[#expected + 1] = value
+                            end
+                            assert.same(expected, shared.replay_cache)
+
+                            local ready, release = async.channel(3), async.channel(3)
+                            local collectors = {}
+                            for index = 1, 3 do
+                                collectors[index] = scope:async(function ()
+                                    return shared:on_subscription(function ()
+                                        ready:send(true)
+                                        release:receive()
+                                    end):take(capacity):to_list()
+                                end)
+                            end
+                            for _ = 1, 3 do
+                                ready:receive()
+                            end
+                            for value = 13, 12 + extra do
+                                assert.is_true(shared:try_emit(value))
+                                expected[#expected + 1] = value
+                            end
+                            assert.is_false(shared:try_emit(100))
+                            for _ = 1, 3 do
+                                release:send(true)
+                            end
+                            for _, collector in ipairs(collectors) do
+                                assert.same(expected, async.await(collector))
+                            end
+                            assert.is_equal(0, shared.subscription_count)
+                            local retained = {}
+                            for value = 13 + extra - replay, 12 + extra do
+                                retained[#retained + 1] = value
+                            end
+                            assert.same(retained, shared.replay_cache)
+                        end
+                    end
+                end
+            end
+        end)
+    )
 
     local function drop_overflow_test(mode, value_after_overflow)
         return runtest(function (t)
@@ -615,14 +668,12 @@ describe("SharedFlowTest", function ()
         runtest(function (t)
             t:expect(1)
             local shared = flow.mutable_shared_flow()
-            local subscribed = false
             local function share(value)
-                if subscribed then async.launch(function () shared:emit(value) end) end
+                if shared.subscription_count > 0 then async.launch(function () shared:emit(value) end) end
             end
             local job = async.launch(function ()
                 shared
                     :on_subscription(function (emit)
-                        subscribed = true
                         emit("collector->A")
                         share("share->A")
                     end)
@@ -651,7 +702,7 @@ describe("SharedFlowTest", function ()
                             t:expect(6)
                         elseif value == "share->B" then
                             t:expect(7)
-                            async.current_context():job():cancel()
+                            assert(async.current_context():job()):cancel()
                         else
                             t:expect_unreached()
                         end
@@ -701,7 +752,9 @@ describe("SharedFlowTest", function ()
             for value = 1, n do
                 shared:emit(value)
                 for _, subscriber in ipairs(subscribers) do
-                    while subscriber.last_received < value do async.yield() end
+                    while subscriber.last_received < value do
+                        async.yield()
+                    end
                     assert.is_equal(value, subscriber.last_received)
                 end
 
@@ -713,8 +766,12 @@ describe("SharedFlowTest", function ()
                             subscriber.last_received = received
                         end)
                 end)
-                while not subscriber.subscribed do async.yield() end
-                while subscriber.last_received < value do async.yield() end
+                while not subscriber.subscribed do
+                    async.yield()
+                end
+                while subscriber.last_received < value do
+                    async.yield()
+                end
                 assert.is_equal(value, subscriber.last_received)
                 table.insert(subscribers, subscriber)
 
@@ -723,7 +780,9 @@ describe("SharedFlowTest", function ()
                     assert.is_equal(value, victim.last_received)
                     victim.job:cancel()
                     async.join(victim.job)
-                    while shared.subscription_count ~= #subscribers do async.yield() end
+                    while shared.subscription_count ~= #subscribers do
+                        async.yield()
+                    end
                 end
             end
 
@@ -731,21 +790,108 @@ describe("SharedFlowTest", function ()
                 assert.is_equal(n, subscriber.last_received)
                 subscriber.job:cancel()
             end
-            for _, subscriber in ipairs(subscribers) do async.join(subscriber.job) end
-            while shared.subscription_count ~= 0 do async.yield() end
+            for _, subscriber in ipairs(subscribers) do
+                async.join(subscriber.job)
+            end
+            while shared.subscription_count ~= 0 do
+                async.yield()
+            end
             local replay = {}
-            for value = 1, n do table.insert(replay, value) end
+            for value = 1, n do
+                table.insert(replay, value)
+            end
             assert.same(replay, shared.replay_cache)
         end)
     )
 
-    -- defer: SharedFlow lacks the bounded shared buffer and on_subscription
-    -- barrier needed to verify delivery and removal across 100 subscribers.
-    pending("testBigBufferManySubscribers")
+    -- adapted: channels acknowledge subscriptions and each round of delivery.
+    it(
+        "testBigBufferManySubscribers",
+        runtest(function (_, scope)
+            local shared = flow.mutable_shared_flow(0, 100)
+            local delivered = async.channel(100)
+            local active = {}
+            for index = 1, 100 do
+                shared:emit(index)
+                for _ = 1, #active do
+                    assert.is_equal(index, delivered:receive())
+                end
+                local ready = async.channel(1)
+                local subscriber = { last = index }
+                subscriber.job = scope:launch(function ()
+                    shared:on_subscription(function () ready:send(true) end):collect(function (value)
+                        assert.is_equal(subscriber.last + 1, value)
+                        subscriber.last = value
+                        delivered:send(value)
+                    end)
+                end)
+                active[#active + 1] = subscriber
+                ready:receive()
+                if index % 2 == 0 then
+                    local victim = table.remove(active, math.floor(#active / 2))
+                    assert.is_equal(index, victim.last)
+                    victim.job:cancel()
+                    async.join(victim.job)
+                end
+            end
+            for _, subscriber in ipairs(active) do
+                assert.is_equal(100, subscriber.last)
+                subscriber.job:cancel()
+                async.join(subscriber.job)
+            end
+            assert.is_equal(0, shared.subscription_count)
+            assert.same({}, shared.replay_cache)
+        end)
+    )
 
-    -- defer: this randomized 1,000-emission StateFlow model depends on nullable
-    -- replay and drop-oldest conflation, which Lua nil cannot represent here.
-    pending("testStateFlowModel")
+    -- adapted: drive both collectors with the same deterministic bursts of
+    -- nullable updates and compare their equality-conflated delivery.
+    it(
+        "testStateFlowModel",
+        runtest(function (_, scope)
+            local state = flow.mutable_state_flow(
+                nil --[[@as integer?]]
+            )
+            local shared = flow.mutable_shared_flow(1, 0, "DROP_OLDEST")
+            assert.is_true(shared:try_emit(nil))
+            local state_values, model_values = async.channel(16), async.channel(16)
+            local state_job = scope:launch(function ()
+                state:collect(function (value) state_values:send({ value = value }) end)
+            end)
+            local model_job = scope:launch(function ()
+                shared:distinct_until_changed():collect(function (value) model_values:send({ value = value }) end)
+            end)
+            assert.is_nil(state_values:receive().value)
+            assert.is_nil(model_values:receive().value)
+            local seed = 1
+            ---@type integer?
+            local previous
+            for _ = 1, 200 do
+                local latest
+                for _ = 1, 5 do
+                    seed = (seed * 48271) % 2147483647
+                    local value = seed % 6
+                    latest = value ~= 0 and value or nil
+                    state:set_value(latest)
+                    if seed % 20 == 0 then shared:reset_replay_cache() end
+                    assert.is_true(shared:try_emit(latest))
+                end
+                if latest ~= previous then
+                    assert.is_equal(latest, state_values:receive().value)
+                    assert.is_equal(latest, model_values:receive().value)
+                    previous = latest
+                else
+                    async.yield()
+                    assert.is_false((state_values:try_receive()))
+                    assert.is_false((model_values:try_receive()))
+                end
+                assert.is_equal(latest, state.value)
+            end
+            state_job:cancel()
+            model_job:cancel()
+            async.join_all(state_job, model_job)
+        end)
+    )
 
     it(
         "testOperatorFusion",
@@ -792,7 +938,7 @@ describe("SharedFlowTest", function ()
                         t:expect(3)
                     elseif value == 3 then
                         t:expect(4)
-                        async.current_context():job():cancel()
+                        assert(async.current_context():job()):cancel()
                     else
                         t:expect_unreached()
                     end
@@ -821,7 +967,7 @@ describe("SharedFlowTest", function ()
                         t:expect(3)
                     elseif value == 3 then
                         t:expect(4)
-                        async.current_context():job():cancel()
+                        assert(async.current_context():job()):cancel()
                     else
                         t:expect_unreached()
                     end

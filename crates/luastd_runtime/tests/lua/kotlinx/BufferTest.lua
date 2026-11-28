@@ -2,7 +2,8 @@
 
 local flow = require("luastd.flow")
 local async = require("luastd.async")
-local runtest = require("luastd_test").runtest
+local luastd_test = require("luastd_test")
+local runtest = luastd_test.runtest
 
 local n = 200
 
@@ -108,13 +109,11 @@ describe("BufferTest", function ()
         local source = flow.empty()
         local invalid = { -3, -2147483648 }
         for _, capacity in ipairs(invalid) do
-            local ok, err = pcall(function () source:buffer(capacity) end)
-            assert.is_false(ok)
+            local err = luastd_test.expect_error(pcall(function () source:buffer(capacity) end))
             assert.is_equal("InvalidArgument", err.kind)
         end
         for _, overflow in ipairs({ "DROP_LATEST", "DROP_OLDEST" }) do
-            local ok, err = pcall(function () source:buffer(async.CONFLATED, overflow) end)
-            assert.is_false(ok)
+            local err = luastd_test.expect_error(pcall(function () source:buffer(async.CONFLATED, overflow) end))
             assert.is_equal("InvalidArgument", err.kind)
         end
     end)
