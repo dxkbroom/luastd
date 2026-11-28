@@ -47,6 +47,11 @@ impl TerminalIo {
         let mut writer = master
             .take_writer()
             .map_err(|err| io_error("open terminal input", err))?;
+        // portable-pty requests cursor inheritance when it creates ConPTY.
+        // Seed a cursor report before starting the child or accepting user input.
+        writer
+            .write_all(b"\x1b[1;1R")
+            .map_err(|err| io_error("initialize terminal cursor", err))?;
         let (output, chunks) = mpsc::channel(1);
         let (input, mut requests) = mpsc::channel::<WriteRequest>(1);
 
@@ -55,13 +60,31 @@ impl TerminalIo {
             .spawn(move || {
                 let mut buffer = [0; CHUNK_BYTES];
                 let mut discard = false;
+                let mut cursor_query = Some(Vec::new());
                 loop {
                     match reader.read(&mut buffer) {
                         Ok(0) => break,
                         Ok(n) => {
-                            // Older ConPTY implementations need the output pipe drained
-                            // while ClosePseudoConsole is running.
-                            if !discard && output.blocking_send(Ok(buffer[..n].to_vec())).is_err() {
+                            if discard {
+                                continue;
+                            }
+                            let bytes = if let Some(mut pending) = cursor_query.take() {
+                                const QUERY: &[u8] = b"\x1b[6n";
+                                pending.extend_from_slice(&buffer[..n]);
+                                if pending.len() < QUERY.len() && QUERY.starts_with(&pending) {
+                                    cursor_query = Some(pending);
+                                    continue;
+                                }
+                                if pending.starts_with(QUERY) {
+                                    pending.drain(..QUERY.len());
+                                }
+                                pending
+                            } else {
+                                buffer[..n].to_vec()
+                            };
+                            // Keep draining when Lua closes its side so that
+                            // older ConPTY implementations can finish closing.
+                            if !bytes.is_empty() && output.blocking_send(Ok(bytes)).is_err() {
                                 discard = true;
                             }
                         }

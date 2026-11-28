@@ -170,11 +170,14 @@ describe("luastd.process", function ()
     if fixture.pty then
         local function read_until(terminal, needle, buffer)
             buffer = buffer or ""
-            while not buffer:find(needle, 1, true) do
-                local chunk = assert(terminal:read(256), "terminal reached EOF before " .. needle)
-                buffer = buffer .. chunk
-                assert(#buffer < 4096, "terminal output exceeded fixture limit")
-            end
+            local ok, err = pcall(async.with_timeout, 3000, function ()
+                while not buffer:find(needle, 1, true) do
+                    local chunk = assert(terminal:read(256), "terminal reached EOF")
+                    buffer = buffer .. chunk
+                    assert(#buffer < 4096, "terminal output exceeded fixture limit")
+                end
+            end)
+            assert(ok, string.format("waiting for %q after receiving %q: %s", needle, buffer, tostring(err)))
             return buffer
         end
 
@@ -186,7 +189,7 @@ describe("luastd.process", function ()
                 local terminal = assert(child:terminal())
                 read_until(terminal, "tty-ready")
                 terminal:resize(101, 34)
-                terminal:write("hello\n")
+                terminal:write("hello\r")
                 local reply = read_until(terminal, "reply:hello")
                 if fixture.posix then
                     read_until(terminal, "size:101x34", reply)
