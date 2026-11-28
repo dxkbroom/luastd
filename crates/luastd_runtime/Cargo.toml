@@ -36,6 +36,15 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 
+[target."cfg(unix)".dependencies]
+rustix = { version = "1", features = ["process", "termios"], optional = true }
+rustix-openpty = { version = "0.2", optional = true }
+
+[target."cfg(windows)".dependencies]
+getrandom = { version = "0.4", optional = true }
+portable-pty = { version = "0.9", optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes"], optional = true }
+
 [features]
 # Effect modules: compiled in only when the host asks; permissions still apply.
 env = []
@@ -48,7 +57,8 @@ lua54 = ["luastd/lua54", "mlua/lua54"]
 lua55 = ["luastd/lua55", "mlua/lua55"]
 luajit = ["luastd/luajit", "mlua/luajit"]
 luajit52 = ["luastd/luajit52", "mlua/luajit52"]
-process = ["dep:which"]
+process = ["dep:getrandom", "dep:which", "dep:windows-sys", "tokio/net"]
+process-pty = ["dep:portable-pty", "dep:rustix", "dep:rustix-openpty", "process"]
 vendored = ["luastd/vendored", "mlua/vendored"]
 
 # Not `workspace = true`: `Builder::debug` needs one audited `unsafe` call, so

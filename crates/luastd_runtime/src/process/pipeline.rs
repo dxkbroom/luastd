@@ -69,20 +69,21 @@ impl UserData for Pipeline {
 pub(super) async fn spawn(
     lua: &Lua,
     perms: &PermissionsContainer,
-    commands: Table,
-    opts: Option<Table>,
+    commands: Value,
+    opts: Value,
 ) -> Result<Pipeline> {
-    let commands = array(commands)?
+    let commands = array(table(commands, "expected an array of pipeline stages")?)?
         .into_iter()
-        .map(|value| match value {
-            Value::Table(stage) => argv(stage),
-            _ => Err(invalid("expected a stage argv array").into()),
-        })
+        .map(argv)
         .collect::<Result<Vec<_>>>()?;
     if commands.len() < 2 {
         return Err(invalid("a pipeline requires at least two stages").into());
     }
     let mut opts = Options::parse(opts, false)?;
+    #[cfg(feature = "process-pty")]
+    if opts.terminal.is_some() {
+        return Err(invalid("a pipeline cannot attach a terminal").into());
+    }
     if !matches!(opts.stderr, Stream::Ignore | Stream::Inherit) {
         return Err(invalid("pipeline stderr must be inherit or ignore").into());
     }
@@ -94,7 +95,7 @@ pub(super) async fn spawn(
     }
     opts.authorize_streams(lua, perms).await?;
 
-    let (first, last) = cancellable(lua, async {
+    let ((first, mut input), (last, mut output)) = cancellable(lua, async {
         Ok::<_, mlua::Error>((
             opts.stdin.stdio(true).await?,
             opts.stdout.stdio(false).await?,
@@ -125,7 +126,19 @@ pub(super) async fn spawn(
     let mut stages = Vec::with_capacity(prepared.len());
     while let Some(mut command) = prepared.pop() {
         match command.spawn() {
-            Ok(child) => stages.push(ChildState::register(&owner, token.child_token(), child)),
+            Ok(child) => {
+                let pipes = ParentPipes {
+                    stdin: prepared.is_empty().then(|| input.take()).flatten(),
+                    stdout: stages.is_empty().then(|| output.take()).flatten(),
+                    stderr: None,
+                };
+                stages.push(ChildState::register(
+                    &owner,
+                    token.child_token(),
+                    child,
+                    pipes,
+                ));
+            }
             Err(error) => {
                 let index = prepared.len() + 1;
                 drop(command);

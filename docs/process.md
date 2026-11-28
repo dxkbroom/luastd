@@ -98,3 +98,35 @@ const [out, gritCode, jqCode] = await Promise.all([
 if (gritCode !== 0 || jqCode !== 0) throw new Error("pipeline failed");
 console.log(out);
 ```
+
+## Interactive programs
+
+Enable `process-pty` on the host to attach a pseudoterminal. The child sees a
+terminal on all three standard streams. The returned terminal carries input and
+combined output. Use it for tools that detect a TTY or render terminal escapes.
+
+```lua
+async.with_timeout(5000, function ()
+    local child = process.spawn({ "grit", "--help" }, {
+        terminal = { cols = 100, rows = 24 },
+    })
+    local terminal = assert(child:terminal())
+    local bytes = terminal:read(4096)
+    if bytes then print(bytes) end
+    terminal:close()
+end)
+```
+
+A terminal can be resized while its child is running. Closing it terminates and
+reaps any remaining direct child. Terminal EOF and child exit are separate
+events. [Bun terminal API](https://bun.com/docs/runtime/child-process#terminal-pty-support)
+
+## Local smoke checks
+
+The required process suite uses its own executable as a fixture and runs with
+an empty search path. With Grit, jq, ripgrep, and GNU tar installed, you can
+also exercise the examples against this checkout.
+
+```sh
+cargo test -p luastd_runtime --features vendored,luajit52,fs,process --test process -- --smoke "$PWD"
+```

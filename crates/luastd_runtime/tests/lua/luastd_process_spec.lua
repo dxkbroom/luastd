@@ -166,4 +166,56 @@ describe("luastd.process", function ()
             assert.are.equal(bytes, result.stdout)
         end)
     end
+
+    if fixture.pty then
+        local function read_until(terminal, needle, buffer)
+            buffer = buffer or ""
+            local ok, err = pcall(async.with_timeout, 3000, function ()
+                while not buffer:find(needle, 1, true) do
+                    local chunk = assert(terminal:read(256), "terminal reached EOF")
+                    buffer = buffer .. chunk
+                    assert(#buffer < 4096, "terminal output exceeded fixture limit")
+                end
+            end)
+            assert(ok, string.format("waiting for %q after receiving %q: %s", needle, buffer, tostring(err)))
+            return buffer
+        end
+
+        it("attaches an interactive terminal and resizes it", function ()
+            async.with_timeout(5000, function ()
+                local child = process.spawn(command("tty"), { terminal = {} })
+                assert.is_nil(child:stdin())
+                assert.is_nil(child:stdout())
+                local terminal = assert(child:terminal())
+                read_until(terminal, "tty-ready")
+                terminal:resize(101, 34)
+                terminal:write("hello\r")
+                local reply = read_until(terminal, "reply:hello")
+                if fixture.posix then
+                    read_until(terminal, "size:101x34", reply)
+                end
+                assert.is_true(child:wait().success)
+                terminal:close()
+                assert.is_nil(terminal:read(1))
+            end)
+        end)
+
+        it("closes the terminal and reaps an abandoned child", function ()
+            local child, terminal = async.with_timeout(5000, function ()
+                local process_child = process.spawn(command("tty-park"), { terminal = {} })
+                local endpoint = assert(process_child:terminal())
+                read_until(endpoint, "tty-ready")
+                return process_child, endpoint
+            end)
+            assert.is_false(child:wait().success)
+            assert.is_nil(terminal:read(1))
+        end)
+
+        it("rejects terminal options that conflict with stdio", function ()
+            local ok = pcall(function ()
+                return process.spawn(command("tty"), { terminal = {}, stdout = "pipe" })
+            end)
+            assert.is_false(ok)
+        end)
+    end
 end)
